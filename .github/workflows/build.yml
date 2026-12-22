@@ -1,0 +1,93 @@
+name: Build DRM3R for iPad
+on:
+  push:
+  workflow_dispatch:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+
+jobs:
+  engine-tests:
+    name: Drummer engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cmake -B build -DDRM3R_PLUGIN=OFF -DDRM3R_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+  ipad:
+    name: iPad app and AUv3 (.ipa)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode on this machine
+        run: |
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_[0-9]*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$X"; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+      - name: Configure
+        run: |
+          cmake -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build build --config Release --target DRM3R_Standalone -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO -quiet 2>&1 | grep -vE "^(note|warning: Run script)" | tail -80
+      - name: Package .ipa
+        run: |
+          set -euo pipefail
+          APP=$(find build -type d -name DRM3R.app | head -1)
+          if ! ls "$APP"/PlugIns/*.appex >/dev/null 2>&1; then
+            mkdir -p "$APP/PlugIns"; cp -R "$(find build -type d -name '*.appex' | head -1)" "$APP/PlugIns/"
+          fi
+          for x in "$APP"/PlugIns/*.appex; do
+            codesign --force --sign - --timestamp=none "$x"
+            plutil -p "$x/Info.plist"
+          done
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          mkdir -p dist/Payload; cp -R "$APP" dist/Payload/
+          cd dist; zip -qry -n .plist DRM3R.ipa Payload; ls -lh DRM3R.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: DRM3R-iPad, path: dist/DRM3R.ipa, if-no-files-found: error }
+
+  simulator:
+    name: Load the AUv3 in an iPad simulator
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for the simulator
+        run: |
+          set -o pipefail
+          X=$(ls -d /Applications/Xcode_[0-9]*.app | grep -vi beta | sort -V | tail -1); sudo xcode-select -s "$X"
+          cmake -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="-" -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_STYLE=Manual
+          cmake --build build --config Release --target DRM3R_Standalone -- -sdk iphonesimulator -quiet 2>&1 | tail -60
+      - name: Run it in a host
+        run: |
+          set -euo pipefail
+          APP=$(find build -type d -name DRM3R.app | head -1); ls "$APP/PlugIns"
+          mkdir -p SimHost.app; cp tools/SimHost/Info.plist SimHost.app/
+          xcrun -sdk iphonesimulator clang++ -std=c++17 -fobjc-arc -arch arm64 -mios-simulator-version-min=16.0 tools/SimHost/main.mm -o SimHost.app/SimHost \
+            -framework UIKit -framework AVFoundation -framework AudioToolbox -framework CoreAudioKit -framework Foundation
+          codesign --force --sign - SimHost.app
+          xcrun simctl list runtimes; DEV=$(xcrun simctl list devices available | grep -E "iPad (Pro|Air)" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          xcrun simctl boot "$DEV"; xcrun simctl bootstatus "$DEV" -b >/dev/null
+          xcrun simctl install "$DEV" "$APP"; xcrun simctl install "$DEV" SimHost.app
+          mkdir -p shots
+          xcrun simctl launch "$DEV" com.maxxpower18.drm3r; sleep 15; xcrun simctl io "$DEV" screenshot shots/app.png
+          xcrun simctl terminate "$DEV" com.maxxpower18.drm3r || true
+          (xcrun simctl launch --console-pty "$DEV" com.maxxpower18.simhost > shots/host.log 2>&1 &) ; sleep 75
+          xcrun simctl io "$DEV" screenshot shots/auv3.png; xcrun simctl io "$DEV" screenshot shots/home.png || true
+          grep SIMHOST shots/host.log || cat shots/host.log
+          cp ~/Library/Logs/DiagnosticReports/*DRM3R* shots/ 2>/dev/null || true
+          grep -q "SIMHOST PASS" shots/host.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: simulator-check, path: shots }

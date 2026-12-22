@@ -141,7 +141,14 @@ void Drm3rProcessor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBu
         if (auto pos = ph->getPosition())
         {
             if (auto b = pos->getBpm(); b && *b > 1.0) h.bpm = *b;
-            if (auto q = pos->getPpqPosition()) { h.ppq = *q; h.playing = pos->getIsPlaying(); }
+            if (auto q = pos->getPpqPosition())
+            {
+                h.ppq = *q;
+                // some hosts move the playhead without ever saying "playing"
+                const double moved = h.ppq - lastPpq, block = n * h.bpm / (60.0 * juce::jmax (1.0, h.sampleRate));
+                h.playing = pos->getIsPlaying() || (moved > 0 && moved < block * 4.0);
+                lastPpq = h.ppq;
+            }
             if (auto bar = pos->getPpqPositionOfLastBarStart()) { h.barStart = *bar; h.hasBarStart = std::abs (h.ppq - *bar) < 8.0; }
         }
     hostBpm = h.bpm;

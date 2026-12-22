@@ -6,7 +6,7 @@ A drummer for your iPad DAW. DRM3R is an AUv3 **MIDI FX** plugin: it makes no so
 
 ## Install (Windows PC, no Mac)
 
-1. Open the latest green run under **Actions** and download **DRM3R-iPad**. Unzip it to get `DRM3R.ipa`.
+1. Download [`DRM3R.ipa`](https://github.com/maxxpower18/drm3r/raw/builds/DRM3R.ipa), always the latest build that passed every check.
 2. On the iPad, turn on **Settings > Privacy & Security > Developer Mode**.
 3. Sideload the `.ipa` with Sideloadly. If it offers to remove app extensions or PlugIns, **don't**: the plugin *is* the extension.
 4. Trust your Apple ID under **Settings > General > VPN & Device Management**.

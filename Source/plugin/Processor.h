@@ -76,6 +76,7 @@ private:
     std::atomic<int> slotFromHost { -1 };
     std::atomic<bool> restored { false };
 
+    double lastPpq = -1.0e9;
     const bool standalone;
     PreviewKit kit;
     std::vector<drm::MidiIn> in;

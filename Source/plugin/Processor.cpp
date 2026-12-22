@@ -9,7 +9,7 @@ Drm3rProcessor::Drm3rProcessor()
       standalone (isStandalone())
 {
     addParameter (onParam = new juce::AudioParameterBool ({ "on", 1 }, "Drummer On", true));
-    addParameter (slotParam = new juce::AudioParameterInt ({ "slot", 1 }, "Slot", 1, kNumSlots, 1));
+    addParameter (slotParam = new juce::AudioParameterInt ({ "slot", 1 }, "Slot", 1, kNumSlots, 2));
     addParameter (fillParam = new juce::AudioParameterBool ({ "fill", 1 }, "Fill Now", false));
     for (auto* p : getParameters()) p->addListener (this);
     in.reserve (1024);

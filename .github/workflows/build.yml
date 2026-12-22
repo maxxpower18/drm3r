@@ -58,6 +58,7 @@ jobs:
 
   simulator:
     name: Load the AUv3 in an iPad simulator
+    needs: ipad
     runs-on: macos-latest
     timeout-minutes: 60
     steps:

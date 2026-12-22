@@ -32,11 +32,11 @@ public:
     void collectGarbage();
 
     std::atomic<bool> enabled { true }, switchOnBar { true }, learning { false };
-    std::atomic<int> mode { 0 }, baseNote { 48 }, outChannel { 10 }, velMin { 1 }, velMax { 127 };
-    std::array<std::atomic<int>, NumVoices> map;
+    std::atomic<int> mode { 0 }, baseNote { 48 };
+    void setKit (const KitView&);
     std::atomic<int> requestSlot { -1 };        // from the screen
     std::atomic<bool> requestFill { false }, preview { false };
-    std::atomic<int> auditionVoice { -1 }, auditionNote { -1 };
+    std::atomic<int> auditionNote { -1 };
 
     // ---- for the screen
     std::atomic<int> playingSlot { -1 }, queuedSlot { -1 }, lastNoteIn { -1 };
@@ -54,7 +54,8 @@ private:
     struct Active { int note = -1, channel = 10, left = 0; };
 
     void render (double t0, double t1, double blockStart, double beatsPerSample, int numSamples, std::vector<MidiOut>&);
-    void play (int voice, int vel, int sample, std::vector<MidiOut>&);
+    void play (int voice, int alt, int vel, int sample, std::vector<MidiOut>&, bool grace = false);
+    KitView readKit() const;
     void noteOn (int note, int vel, int channel, int sample, std::vector<MidiOut>&);
     void allOff (std::vector<MidiOut>&, int sample);
     void start (int newSlot, double at, double origin);
@@ -78,11 +79,16 @@ private:
     bool wasPlaying = false, wasEnabled = true;
     double expected = 0, previewPpq = 0;
     double bpm = 120, sampleRate = 48000;
+    // the kit crosses to the audio thread as plain numbers
+    std::array<std::atomic<int>, kBasics> kitNotes;
+    std::array<std::atomic<int>, kExtras> kitExtras;    // note * 256 + role, 0 = off
+    std::atomic<int> kitChannel { 10 }, kitMin { 1 }, kitMax { 127 };
+    KitView kit;
+    std::array<int64_t, 128> noteStart {};
     int64_t clock = 0;
     std::array<int64_t, NumVoices> lastPlayed {};
 };
 
 // Standard MIDI file (type 0, 960 ticks per quarter) of the first `bars` bars
-std::vector<uint8_t> midiFile (const Performance&, int bars, double bpm, const NoteMap&, int channel, int velMin, int velMax, const std::string& name);
-int mapVelocity (int vel, int velMin, int velMax);
+std::vector<uint8_t> midiFile (const Performance&, int bars, double bpm, const KitView&, const std::string& name);
 } // namespace drm

@@ -70,6 +70,7 @@ struct Drm3rEditor::Page : juce::Component
         void paint (Graphics& g) override
         {
             heading (g, "GENRE", getLocalBounds().toFloat().removeFromTop (24));
+            write (g, "at home around " + String (genre (o.p.current().genre).bpm) + " BPM", getLocalBounds().toFloat().removeFromTop (24).withTrimmedRight (4), body (13.0f), muted, juce::Justification::centredRight);
             for (int i = 0; i < kNumGenres; ++i)
             {
                 auto r = cell (i).reduced (2.0f); const bool on = o.p.current().genre == i;
@@ -225,6 +226,7 @@ struct Drm3rEditor::Page : juce::Component
         void paint (Graphics& g) override
         {
             const auto& s = o.p.current(); const auto& perf = o.p.performance (o.p.selectedSlot());
+            const auto kit = viewOf (o.p.kit());
             const bool here = o.p.player.playingSlot == o.p.selectedSlot();
 
             heading (g, "BAR " + String (bar + 1), getLocalBounds().toFloat().removeFromTop (22).withWidth (labelW));
@@ -282,7 +284,8 @@ struct Drm3rEditor::Page : juce::Component
                 auto it = std::lower_bound (perf.notes.begin(), perf.notes.end(), b0 - 0.01, [] (const Note& n, double b) { return n.beat < b; });
                 for (; it != perf.notes.end() && it->beat < b0 + 4.0 - 0.01; ++it)
                 {
-                    if (pieceOf (it->voice) != piece || (own && it->voice != Clap)) continue;
+                    const int voice = route (kit, it->voice, it->alt, it->vel, [] (int, int, int) {});      // the drum that really sounds
+                    if (voice < 0 || pieceOf (voice) != piece || (own && voice != Clap)) continue;
                     const float bw = juce::jmin (13.0f, r.getWidth() / 32.0f), v = (float) it->vel / 127.0f;
                     const float stepW = r.getWidth() / 16.0f;
                     const float x = r.getX() + (float) ((it->beat - b0 + it->ms * msToBeat) / 4.0) * r.getWidth() + (stepW - bw) * 0.5f;
@@ -290,7 +293,7 @@ struct Drm3rEditor::Page : juce::Component
                     if (x < r.getX() - 2) continue;
                     const Colour c2 = purple.interpolatedWith (lilac, juce::jlimit (0.0f, 1.0f, v * 1.4f - 0.5f)).withAlpha (off ? 0.2f : 0.35f + 0.65f * v);
                     g.setColour (c2);
-                    if (it->voice == HatOpen || it->voice == HatHalf || it->voice == Ride) g.drawRoundedRectangle (h.reduced (1), 2.5f, 2.0f);
+                    if (voice == HatOpen || voice == HatHalf || voice == Ride) g.drawRoundedRectangle (h.reduced (1), 2.5f, 2.0f);
                     else g.fillRoundedRectangle (h, 2.5f);
                 }
             }
@@ -299,6 +302,12 @@ struct Drm3rEditor::Page : juce::Component
                 auto area = getLocalBounds().toFloat().withTrimmedTop (30).withTrimmedLeft (labelW);
                 const float x = area.getX() + (float) (std::fmod (pos, 4.0) / 4.0) * area.getWidth();
                 g.setColour (text.withAlpha (0.85f)); g.fillRect (x, area.getY(), 2.0f, area.getHeight());
+            }
+            if (! o.p.power())
+            {
+                auto c = getLocalBounds().toFloat().withTrimmedTop (30).withSizeKeepingCentre (430, 44);
+                g.setColour (ink); g.fillRoundedRectangle (c, 8); g.setColour (purple); g.drawRoundedRectangle (c, 8, 1.5f);
+                write (g, "Drummer off. Your own MIDI plays straight through.", c, bold (16.0f), text, juce::Justification::centred);
             }
         }
         int brush = -1; int lastStep = -1; int editing = -1;
@@ -342,7 +351,10 @@ struct Drm3rEditor::Page : juce::Component
                 {
                     if (e.position.x > labelW - 44)
                     {
-                        static const int v[] = { Kick, Snare, HatClosed, Ride, TomMid, Tamb }; o.p.player.auditionVoice = v[piece];
+                        static const int v[] = { 0, 1, 2, 4, 7 }; int note = -1;
+                        if (piece < PiecePerc) note = o.p.kit().notes[(size_t) v[piece]];
+                        else for (const auto& x : o.p.kit().extras) if (x.on && x.note >= 0 && note < 0) note = x.note;
+                        if (note >= 0) o.p.player.auditionNote = note;
                     }
                     else if (i >= 4 && e.position.y > row (i).getCentreY() && (piece == PieceKick ? o.p.current().ownKick : o.p.current().ownSnare))
                     {
@@ -358,173 +370,326 @@ struct Drm3rEditor::Page : juce::Component
         void mouseUp (const juce::MouseEvent&) override { editing = -1; }
     } grooveView { *this };
 
-    // ============================================================ kit map
-    struct KitMap : juce::Component
+    // ============================================================ name sheet (slots, extra drums, presets)
+    struct NameSheet : juce::Component
     {
-        Page& o; int voice = 0; bool learn = false; int lastIn = -1;
-        Button hear { "Hear it" }, next { "Next drum", Button::Solid }, learnBtn { "Learn from MIDI in" }, done { "Done", Button::Solid };
-        std::vector<std::unique_ptr<Button>> presets;
-        Stepper channel { "MIDI channel out" }, base { "Slot keys start at" };
-        Choice names { "Middle C is called", { "C3", "C4" } }, mode { "Slots play", { "With the song", "While key held" } }, sw { "Live key presses switch", { "On the bar", "Instantly" } };
-        Knob lo { "Softest", 0.0f }, hi { "Loudest", 1.0f };
-        explicit KitMap (Page& pg) : o (pg)
-        {
-            setTitle ("Kit map");
-            for (auto* c : std::initializer_list<Component*> { &hear, &next, &learnBtn, &done, &channel, &base, &names, &mode, &sw, &lo, &hi }) addAndMakeVisible (c);
-            for (int i = 0; i < (int) mapPresets().size(); ++i)
-            {
-                presets.push_back (std::make_unique<Button> (mapPresets()[(size_t) i].name)); presets.back()->size = 13.5f; addAndMakeVisible (*presets.back());
-                presets.back()->onTap = [this, i] { o.p.usePreset (i); repaint(); };
-            }
-            auto& pl = o.p.player;
-            hear.onTap = [this] { o.p.player.auditionVoice = voice; };
-            next.onTap = [this] { voice = (voice + 1) % NumVoices; o.p.player.auditionVoice = voice; repaint(); };
-            learnBtn.onTap = [this] { learn = ! learn; o.p.player.learning = learn; o.p.player.lastNoteIn = -1; learnBtn.set (learn); repaint(); };
-            done.onTap = [this] { o.showMap (false); };
-            channel.onStep = [this, &pl] (int d) { pl.outChannel = juce::jlimit (1, 16, pl.outChannel + d); o.p.globalsChanged(); refresh(); };
-            base.onStep = [this, &pl] (int d) { pl.baseNote = juce::jlimit (0, 127 - Player::kStopOffset, pl.baseNote + d * 12); o.p.globalsChanged(); refresh(); o.slots.repaint(); };
-            names.onPick = [this] (int i) { o.p.noteNamesC3 = i == 0; o.p.globalsChanged(); refresh(); o.slots.repaint(); };
-            mode.onPick = [this, &pl] (int i) { pl.mode = i; o.p.globalsChanged(); o.refresh(); };
-            sw.onPick = [this, &pl] (int i) { pl.switchOnBar = i == 0; o.p.globalsChanged(); };
-            lo.show = hi.show = [] (float v) { return String (1 + juce::roundToInt (v * 126)); };
-            lo.onChange = [this, &pl] (float v) { pl.velMin = juce::jlimit (1, pl.velMax - 10, 1 + juce::roundToInt (v * 126)); o.p.globalsChanged(); };
-            hi.onChange = [this, &pl] (float v) { pl.velMax = juce::jlimit (pl.velMin + 10, 127, 1 + juce::roundToInt (v * 126)); o.p.globalsChanged(); };
-        }
-        void refresh()
-        {
-            auto& pl = o.p.player;
-            channel.set (String (pl.outChannel)); base.set (noteName (pl.baseNote, o.p.noteNamesC3) + "  to  " + noteName (pl.baseNote + kNumSlots - 1, o.p.noteNamesC3));
-            names.set (o.p.noteNamesC3 ? 0 : 1); mode.set (pl.mode); sw.set (pl.switchOnBar ? 0 : 1);
-            lo.set ((float) (pl.velMin - 1) / 126.0f); hi.set ((float) (pl.velMax - 1) / 126.0f); repaint();
-        }
-        void tick()
-        {
-            const int n = o.p.player.lastNoteIn.exchange (-1);
-            if (n >= 0 && learn && isVisible()) assign (n);
-        }
-        void assign (int note) { o.p.setMap (voice, note); repaint(); }
-        Rectangle<float> list, pads, side; int padCols = 8, padRows = 8;
-        static constexpr int firstPad = 24;
-        void resized() override
-        {
-            auto r = getLocalBounds().toFloat().reduced (14, 10); r.removeFromTop (48);
-            const bool low = r.getHeight() < 440.0f; side = r.removeFromRight (low ? 460.0f : juce::jmin (270.0f, r.getWidth() * 0.26f)); r.removeFromRight (16);
-            list = r.removeFromLeft (r.getWidth() * 0.44f); r.removeFromLeft (16);
-            auto foot = r.removeFromBottom (44); pads = r.withTrimmedBottom (8);
-            auto f = foot.toNearestInt(); const int w = f.getWidth() / 3;
-            hear.setBounds (f.removeFromLeft (w - 6)); f.removeFromLeft (6); next.setBounds (f.removeFromLeft (w - 6)); f.removeFromLeft (6); learnBtn.setBounds (f);
-            done.setBounds (getWidth() - 14 - 90, 10, 90, 36);
-            auto s = side.toNearestInt(); s.removeFromTop (22);
-            const int cols = low ? 2 : 1, gap = 7, rows = low ? 3 : 5;
-            const int h = juce::jlimit (24, 36, (s.getHeight() - 90 - rows * (17 + gap) - 14) / (rows + 2));
-            for (int i = 0; i < (int) presets.size(); i += 2)
-            {
-                auto line = s.removeFromTop (h); s.removeFromTop (5);
-                presets[(size_t) i]->setBounds (line.removeFromLeft (line.getWidth() / 2 - 3)); line.removeFromLeft (6); presets[(size_t) i + 1]->setBounds (line);
-            }
-            s.removeFromTop (4);
-            Component* five[] = { &channel, &base, &names, &mode, &sw };
-            for (int i = 0; i < 5; i += cols)
-            {
-                auto line = s.removeFromTop (h + 17); s.removeFromTop (gap);
-                if (cols == 2 && i + 1 < 5) { five[i]->setBounds (line.removeFromLeft (line.getWidth() / 2 - 5)); line.removeFromLeft (10); five[i + 1]->setBounds (line); }
-                else five[i]->setBounds (line);
-            }
-            auto k = s.removeFromTop (juce::jmin (84, s.getHeight())); lo.setBounds (k.removeFromLeft (k.getWidth() / 2)); hi.setBounds (k);
-        }
-        Rectangle<float> voiceCell (int i) const { const float h = list.getHeight() / 11.0f, w = list.getWidth() / 2.0f; return Rectangle<float> (list.getX() + (float) (i / 11) * w, list.getY() + (float) (i % 11) * h, w, h).reduced (2); }
-        Rectangle<float> padCell (int i) const { const float w = pads.getWidth() / (float) padCols, h = pads.getHeight() / (float) padRows; return Rectangle<float> (pads.getX() + (float) (i % padCols) * w, pads.getBottom() - (float) (i / padCols + 1) * h, w, h).reduced (2); }
-        void paint (Graphics& g) override
-        {
-            g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), 10); g.setColour (line); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 10, 1);
-            write (g, "KIT MAP", { 14, 8, 120, 40 }, poster (30.0f), lilac);
-            write (g, learn ? "Listening: hit the " + String (voiceName (voice)).toLowerCase() + " on your sampler, keyboard or pads."
-                            : "Tap pads until you hear the " + String (voiceName (voice)).toLowerCase() + ". The last one you tap is kept.",
-                   { 128, 10, (float) getWidth() - 240, 40 }, body (17.0f), learn ? amber : text);
-            heading (g, "START FROM", side.withHeight (20));
-            for (int i = 0; i < NumVoices; ++i)
-            {
-                auto r = voiceCell (i); const bool on = i == voice;
-                g.setColour (on ? purple : raised); g.fillRoundedRectangle (r, 5);
-                auto t = r.reduced (10, 0); const int n = o.p.player.map[(size_t) i];
-                write (g, noteName (n, o.p.noteNamesC3) + "  " + String (n), t.removeFromRight (66), body (14.0f), on ? ink : muted, juce::Justification::centredRight);
-                write (g, voiceName (i), t, bold (15.0f), on ? ink : text);
-            }
-            const int mine = o.p.player.map[(size_t) voice];
-            for (int i = 0; i < padCols * padRows; ++i)
-            {
-                const int n = firstPad + i; auto r = padCell (i); juce::StringArray who;
-                for (int v = 0; v < NumVoices; ++v) if (o.p.player.map[(size_t) v] == n) who.add (voiceShort (v));
-                const bool on = n == mine;
-                g.setColour (on ? purple : (who.isEmpty() ? raised.darker (0.25f) : deep)); g.fillRoundedRectangle (r, 5);
-                auto t = r.reduced (5, 3);
-                write (g, noteName (n, o.p.noteNamesC3), t.removeFromTop (t.getHeight() * 0.48f), bold (13.5f), on ? ink : (who.isEmpty() ? muted : lilac));
-                write (g, who.size() > 1 ? who[0] + " +" + String (who.size() - 1) : who.joinIntoString (""), t, body (11.0f), on ? ink : text);
-            }
-        }
-        void mouseDown (const juce::MouseEvent& e) override
-        {
-            for (int i = 0; i < NumVoices; ++i) if (voiceCell (i).contains (e.position)) { voice = i; o.p.player.auditionVoice = i; repaint(); return; }
-            for (int i = 0; i < padCols * padRows; ++i) if (padCell (i).contains (e.position)) { o.p.player.auditionNote = firstPad + i; assign (firstPad + i); return; }
-        }
-    } kitMap { *this };
-
-    // ============================================================ rename sheet
-    struct Rename : juce::Component
-    {
-        Page& o; juce::TextEditor box; Button ok { "Save", Button::Solid }; std::vector<std::unique_ptr<Button>> quick;
-        explicit Rename (Page& pg) : o (pg)
+        Page& o; juce::TextEditor box; Button ok { "Save", Button::Solid }; std::vector<std::unique_ptr<Button>> quick; String title; std::function<void (String)> done;
+        explicit NameSheet (Page& pg) : o (pg)
         {
             addAndMakeVisible (box); addAndMakeVisible (ok);
             box.setFont (bold (20.0f)); box.setInputRestrictions (24); box.setJustification (juce::Justification::centredLeft); box.setIndents (12, 0);
             box.setColour (juce::TextEditor::backgroundColourId, ink); box.setColour (juce::TextEditor::textColourId, text); box.setColour (juce::TextEditor::outlineColourId, line);
             box.setColour (juce::TextEditor::focusedOutlineColourId, purple); box.setColour (juce::TextEditor::highlightColourId, deep); box.setColour (juce::CaretComponent::caretColourId, purple);
-            for (auto* n : { "Intro", "Verse", "Pre-Chorus", "Chorus", "Post-Chorus", "Bridge", "Breakdown", "Build", "Solo", "Half-Time", "Drop", "Outro" })
-            {
-                quick.push_back (std::make_unique<Button> (n)); addAndMakeVisible (*quick.back());
-                quick.back()->onTap = [this, n] { box.setText (n); save(); };
-            }
-            ok.onTap = [this] { save(); }; box.onReturnKey = [this] { save(); }; box.onEscapeKey = [this] { setVisible (false); };
+            ok.onTap = [this] { save(); }; box.onReturnKey = [this] { save(); }; box.onEscapeKey = [this] { close(); };
         }
-        void save() { const auto n = box.getText().trim(); if (n.isNotEmpty()) o.p.edit ([&] (Slot& s) { s.name = n.toStdString(); }); box.giveAwayKeyboardFocus(); setVisible (false); o.refresh(); }
-        Rectangle<int> card() const { return getLocalBounds().withSizeKeepingCentre (juce::jmin (560, getWidth() - 40), 236).withY (juce::jmax (20, getHeight() / 10)); }
+        void open (String heading, String now, juce::StringArray chips, std::function<void (String)> then)
+        {
+            title = std::move (heading); done = std::move (then); quick.clear();
+            for (const auto& c : chips) { quick.push_back (std::make_unique<Button> (c)); addAndMakeVisible (*quick.back()); quick.back()->onTap = [this, c] { box.setText (c); juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<NameSheet> (this)] { if (safe != nullptr) safe->save(); }); }; }
+            box.setText (now); setVisible (true); toFront (false); resized(); repaint(); box.selectAll();
+            if (chips.isEmpty()) box.grabKeyboardFocus();
+        }
+        void close() { box.giveAwayKeyboardFocus(); setVisible (false); }
+        void save() { const auto n = box.getText().trim(); auto f = done; close(); if (n.isNotEmpty() && f) f (n); }
+        Rectangle<int> card() const { return getLocalBounds().withSizeKeepingCentre (juce::jmin (560, getWidth() - 40), quick.empty() ? 98 : 236).withY (juce::jmax (20, getHeight() / 10)); }
         void paint (Graphics& g) override
         {
             g.fillAll (ink.withAlpha (0.8f)); auto c = card().toFloat(); g.setColour (panel); g.fillRoundedRectangle (c, 12); g.setColour (purple); g.drawRoundedRectangle (c, 12, 1.5f);
-            heading (g, "NAME THIS SLOT", c.reduced (18, 12).removeFromTop (22));
+            heading (g, title, c.reduced (18, 12).removeFromTop (22));
         }
         void resized() override
         {
             auto c = card().reduced (18, 12); c.removeFromTop (28); auto top = c.removeFromTop (44); ok.setBounds (top.removeFromRight (90)); top.removeFromRight (8); box.setBounds (top); c.removeFromTop (12);
             const int w = c.getWidth() / 4, h = c.getHeight() / 3;
-            for (int i = 0; i < 12; ++i) quick[(size_t) i]->setBounds (Rectangle<int> (c.getX() + (i % 4) * w, c.getY() + (i / 4) * h, w, h).reduced (3));
+            for (int i = 0; i < (int) quick.size(); ++i) quick[(size_t) i]->setBounds (Rectangle<int> (c.getX() + (i % 4) * w, c.getY() + (i / 4) * h, w, h).reduced (3));
         }
         void visibilityChanged() override { o.drag.setVisible (! isVisible()); }      // the native drag view would otherwise sit on top
-        void mouseDown (const juce::MouseEvent& e) override { if (! card().contains (e.getPosition())) setVisible (false); }
-    } rename { *this };
+        void mouseDown (const juce::MouseEvent& e) override { if (! card().contains (e.getPosition())) close(); }
+    } sheet { *this };
+
+    // ============================================================ kit map
+    struct KitMap : juce::Component
+    {
+        Page& o; int sel = 0; bool learn = false, picking = false;        // sel: 0-8 the kit, 9-16 your extras
+        Button hear { "Hear it" }, next { "Next drum", Button::Solid }, learnBtn { "Learn from MIDI in" }, done { "Done", Button::Solid };
+        Button nameIt { "Rename" }, plays { "What it plays" }, onOff { "On" };
+        PresetList list; Button load { "Load", Button::Solid }, saveNew { "Save new" }, update { "Update" }, remove { "Delete" };
+        Stepper channel { "MIDI channel out" }, base { "Slot keys start at" };
+        Choice names { "Middle C is called", { "C3", "C4" } }, mode { "Slots play", { "With the song", "While key held" } }, sw { "Live key presses switch", { "On the bar", "Instantly" } };
+        Knob lo { "Softest", 0.0f }, hi { "Loudest", 1.0f };
+        static constexpr const char* builtIn[2] = { "General MIDI", "Pads from C1" };
+
+        explicit KitMap (Page& pg) : o (pg)
+        {
+            setTitle ("Kit map");
+            for (auto* c : std::initializer_list<Component*> { &hear, &next, &learnBtn, &done, &nameIt, &plays, &onOff, &list, &load, &saveNew, &update, &remove, &channel, &base, &names, &mode, &sw, &lo, &hi }) addAndMakeVisible (c);
+            auto& pl = o.p.player;
+            hear.onTap = [this] { audition (note()); };
+            next.onTap = [this] { choose ((sel + 1) % (isExtra() || sel < kBasics - 1 || kitHasExtras() ? lastUsed() + 1 : kBasics)); };
+            learnBtn.onTap = [this] { learn = ! learn; o.p.player.learning = learn; o.p.player.lastNoteIn = -1; learnBtn.set (learn); repaint(); };
+            done.onTap = [this] { o.showMap (false); };
+            nameIt.onTap = [this] { askName(); };
+            plays.onTap = [this] { picking = ! picking; plays.set (picking); repaint(); };
+            onOff.onTap = [this] { toggle (sel - kBasics); };
+
+            list.fixed = 2;
+            list.onSelect = [this] { armed = false; refreshButtons(); }; list.onOpen = [this] { load.onTap(); };
+            load.onTap = [this]
+            {
+                const auto n = list.chosen(); if (n.isEmpty()) return;
+                if (list.index < 2) { const bool pads = list.index == 1; o.p.editKit ([pads] (Kit& k) { k.notes = Kit().notes; if (pads) for (int i = 0; i < kBasics; ++i) k.notes[(size_t) i] = 36 + i; }); o.p.kitPresetName = n; }
+                else if (! o.p.loadKit (n)) o.toast ("Couldn't open that kit map.");
+                refresh();
+            };
+            saveNew.onTap = [this] { o.sheet.open ("NAME THIS KIT MAP", {}, {}, [this] (String n) { n = o.unused (n, list.items); o.toast (o.p.saveKit (n) ? "Kit map saved." : "Couldn't save here."); refresh(); }); };
+            update.onTap = [this] { if (list.index >= 2) { o.toast (o.p.saveKit (list.chosen()) ? "Kit map updated." : "Couldn't save here."); refresh(); } };
+            remove.onTap = [this] { if (list.index < 2) return; if (! armed) { armed = true; refreshButtons(); return; } armed = false; o.p.kitPresets.remove (list.chosen()); list.index = -1; refresh(); };
+
+            channel.onStep = [this] (int d) { o.p.editKit ([d] (Kit& k) { k.channel = juce::jlimit (1, 16, k.channel + d); }); refresh(); };
+            base.onStep = [this, &pl] (int d) { pl.baseNote = juce::jlimit (0, 127 - Player::kStopOffset, pl.baseNote + d * 12); o.p.globalsChanged(); refresh(); o.refresh(); };
+            names.onPick = [this] (int i) { o.p.noteNamesC3 = i == 0; o.p.globalsChanged(); refresh(); o.refresh(); };
+            mode.onPick = [this, &pl] (int i) { pl.mode = i; o.p.globalsChanged(); o.refresh(); };
+            sw.onPick = [this, &pl] (int i) { pl.switchOnBar = i == 0; o.p.globalsChanged(); };
+            lo.show = hi.show = [] (float v) { return String (1 + juce::roundToInt (v * 126)); };
+            lo.onChange = [this] (float v) { o.p.editKit ([v] (Kit& k) { k.velMin = juce::jlimit (1, k.velMax - 10, 1 + juce::roundToInt (v * 126)); }); };
+            hi.onChange = [this] (float v) { o.p.editKit ([v] (Kit& k) { k.velMax = juce::jlimit (k.velMin + 10, 127, 1 + juce::roundToInt (v * 126)); }); };
+        }
+
+        bool armed = false;
+        bool isExtra() const { return sel >= kBasics; }
+        const Extra& extra() const { return o.p.kit().extras[(size_t) (sel - kBasics)]; }
+        bool kitHasExtras() const { return lastUsed() >= kBasics; }
+        int lastUsed() const { int n = kBasics - 1; for (int i = 0; i < kExtras; ++i) if (! o.p.kit().extras[(size_t) i].name.empty()) n = kBasics + i; return n; }
+        int note() const { return isExtra() ? extra().note : o.p.kit().notes[(size_t) sel]; }
+        String drumName (int i) const { return i < kBasics ? String (basicName (i)) : utf (o.p.kit().extras[(size_t) (i - kBasics)].name); }
+        void audition (int n) { if (n >= 0) o.p.player.auditionNote = n; }
+        void choose (int i) { sel = i; picking = false; plays.set (false); audition (note()); refresh(); resized(); }
+        void toggle (int e) { o.p.editKit ([e] (Kit& k) { auto& x = k.extras[(size_t) e]; x.on = ! x.on; }); refresh(); o.grooveView.repaint(); }
+        void askName()
+        {
+            const int e = sel - kBasics;
+            o.sheet.open ("NAME THIS DRUM", utf (extra().name), { "Clap", "Side Stick", "Rimshot", "Tambourine", "Shaker", "Cowbell", "China", "Splash", "Crash 2", "Ride Bell", "Low Tom", "Foot Hat" }, [this, e] (String n)
+            {
+                const bool fresh = o.p.kit().extras[(size_t) e].name.empty();
+                o.p.editKit ([&] (Kit& k) { auto& x = k.extras[(size_t) e]; x.name = n.toStdString(); if (fresh) { x.on = true; x.role = guessRole (x.name); } });
+                sel = kBasics + e; picking = fresh && extra().role == 0; plays.set (picking);
+                refresh(); resized();
+            });
+        }
+        void refreshButtons()
+        {
+            const bool mine = list.index >= 2;
+            load.setEnabled (list.index >= 0); update.setEnabled (mine); remove.setEnabled (mine); remove.set (armed, armed ? "Tap to delete" : "Delete");
+            for (auto* b : { &load, &update, &remove }) b->repaint();
+        }
+        void refresh()
+        {
+            auto& pl = o.p.player; const auto& k = o.p.kit();
+            juce::StringArray all { builtIn[0], builtIn[1] }; all.addArray (o.p.kitPresets.names()); list.set (all, o.p.kitPresetName);
+            channel.set (String (k.channel)); base.set (noteName (pl.baseNote, o.p.noteNamesC3) + "  to  " + noteName (pl.baseNote + kNumSlots - 1, o.p.noteNamesC3));
+            names.set (o.p.noteNamesC3 ? 0 : 1); mode.set (pl.mode); sw.set (pl.switchOnBar ? 0 : 1);
+            lo.set ((float) (k.velMin - 1) / 126.0f); hi.set ((float) (k.velMax - 1) / 126.0f);
+            for (auto* b : { &nameIt, &plays, &onOff }) b->setVisible (isExtra());
+            if (isExtra()) { nameIt.set (false, extra().name.empty() ? "Name it" : "Rename"); onOff.set (extra().on, extra().on ? "On" : "Off"); }
+            refreshButtons(); repaint();
+        }
+        void tick() { const int n = o.p.player.lastNoteIn.exchange (-1); if (n >= 0 && learn && isVisible()) assign (n); }
+        void assign (int n)
+        {
+            const int i = sel;
+            o.p.editKit ([i, n] (Kit& k) { if (i < kBasics) k.notes[(size_t) i] = n; else { auto& x = k.extras[(size_t) (i - kBasics)]; x.note = n; if (! x.name.empty()) x.on = true; } });
+            refresh(); o.grooveView.repaint();
+        }
+
+        Rectangle<float> drums, pads, sideHead; int padCols = 8, padRows = 8;
+        static constexpr int firstPad = 24;
+        void resized() override
+        {
+            auto r = getLocalBounds().toFloat().reduced (14, 10); r.removeFromTop (46);
+            const bool low = r.getHeight() < 440.0f;
+            auto side = r.removeFromRight (low ? 600.0f : juce::jmin (276.0f, r.getWidth() * 0.32f)).toNearestInt(); r.removeFromRight (16);
+            drums = r.removeFromLeft (r.getWidth() * (low ? 0.48f : 0.49f)); r.removeFromLeft (14);
+            auto row = [] (Rectangle<int> f, std::initializer_list<Component*> cs) { const int n = (int) cs.size(), w = (f.getWidth() + 6) / n; for (auto* c : cs) { c->setBounds (f.removeFromLeft (w - 6)); f.removeFromLeft (6); } };
+            const float bh = low ? 32.0f : 40.0f;
+            row (r.removeFromBottom (bh).toNearestInt(), { &hear, &next, &learnBtn }); r.removeFromBottom (6);
+            if (isExtra()) { row (r.removeFromBottom (bh).toNearestInt(), { &nameIt, &plays, &onOff }); r.removeFromBottom (6); }
+            pads = r;
+            done.setBounds (getWidth() - 14 - 90, 8, 90, 36);
+
+            auto presets = low ? side.removeFromLeft (216) : side.removeFromTop (side.getHeight() * 40 / 100);
+            if (low) side.removeFromLeft (14); else side.removeFromTop (8);
+            sideHead = presets.removeFromTop (22).toFloat();
+            const int ph = low ? 28 : 32;
+            row (presets.removeFromBottom (ph), { &update, &remove }); presets.removeFromBottom (5); row (presets.removeFromBottom (ph), { &load, &saveNew }); presets.removeFromBottom (5);
+            list.setBounds (presets);
+
+            Component* six[] = { &channel, &base, &names, &mode, &sw };
+            if (low)
+            {
+                const int h = side.getHeight() / 3, w = side.getWidth() / 2;
+                for (int i = 0; i < 5; ++i) six[i]->setBounds (Rectangle<int> (side.getX() + (i % 2) * w, side.getY() + (i / 2) * h, w - 8, juce::jmin (h - 8, 56)));
+                auto k = Rectangle<int> (side.getX() + w, side.getY() + 2 * h, w - 8, h); lo.setBounds (k.removeFromLeft (k.getWidth() / 2)); hi.setBounds (k);
+            }
+            else
+            {
+                const int knob = juce::jlimit (0, 78, side.getHeight() - 5 * 48), h = (side.getHeight() - knob) / 5;
+                for (auto* c : six) c->setBounds (side.removeFromTop (h).withTrimmedBottom (6));
+                lo.setBounds (side.removeFromLeft (side.getWidth() / 2)); hi.setBounds (side);
+            }
+        }
+        Rectangle<float> drumCell (int i) const
+        {
+            auto r = drums; r.removeFromTop (22);
+            const float h = r.getHeight() / 9.0f, w = r.getWidth() / 2.0f;
+            return Rectangle<float> (r.getX() + (i < kBasics ? 0.0f : w), r.getY() + (float) (i < kBasics ? i : i - kBasics) * h, w, h).reduced (2);
+        }
+        Rectangle<float> padCell (int i) const { const float w = pads.getWidth() / (float) padCols, h = pads.getHeight() / (float) padRows; return Rectangle<float> (pads.getX() + (float) (i % padCols) * w, pads.getBottom() - (float) (i / padCols + 1) * h, w, h).reduced (2); }
+        Rectangle<float> roleCell (int i) const { const float w = pads.getWidth() / 2.0f, h = pads.getHeight() / 10.0f; return Rectangle<float> (pads.getX() + (float) (i / 10) * w, pads.getY() + (float) (i % 10) * h, w, h).reduced (2); }
+        String instruction() const
+        {
+            const auto n = drumName (sel).toLowerCase();
+            if (isExtra() && extra().name.empty()) return "This one is free. Name it to add another drum.";
+            if (picking) return "What should the drummer play on your " + n + "?";
+            if (learn) return "Listening: hit the " + n + " on your sampler, keyboard or pads.";
+            return "Tap pads until you hear the " + n + ". The last one you tap is kept.";
+        }
+        void paint (Graphics& g) override
+        {
+            g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), 10); g.setColour (line); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 10, 1);
+            write (g, "KIT MAP", { 14, 6, 120, 40 }, poster (30.0f), lilac);
+            write (g, instruction(), { 128, 8, (float) getWidth() - 240, 40 }, body (17.0f), learn ? amber : text);
+            heading (g, "KIT MAPS", sideHead);
+            auto heads = drums.withHeight (20); heading (g, "YOUR KIT", heads); heading (g, "EXTRAS", heads.withTrimmedLeft (drums.getWidth() * 0.5f + 2));
+            const auto& k = o.p.kit();
+            for (int i = 0; i < kOutputs; ++i)
+            {
+                auto r = drumCell (i); const bool on = i == sel; const bool ex = i >= kBasics; const Extra* x = ex ? &k.extras[(size_t) (i - kBasics)] : nullptr;
+                const bool free = ex && x->name.empty(), live = ! ex || x->on;
+                g.setColour (on ? purple : raised.withAlpha (free ? 0.5f : 1.0f)); g.fillRoundedRectangle (r, 5);
+                auto t = r.reduced (10, 0);
+                if (free) { write (g, "+  Add a drum", t, body (14.0f), on ? ink : dim); continue; }
+                if (ex)     // on/off switch
+                {
+                    auto s = Rectangle<float> (32, 18).withCentre ({ t.getRight() - 14, r.getCentreY() });
+                    g.setColour (on ? ink.withAlpha (0.35f) : (live ? purple : line)); g.fillRoundedRectangle (s, 9);
+                    g.setColour (live ? (on ? lilac : ink) : muted); g.fillEllipse (Rectangle<float> (13, 13).withCentre ({ live ? s.getRight() - 9 : s.getX() + 9, s.getCentreY() }));
+                    t.removeFromRight (38);
+                }
+                const int n = ex ? x->note : k.notes[(size_t) i];
+                write (g, n >= 0 ? noteName (n, o.p.noteNamesC3) : String ("no pad"), t.removeFromRight (n >= 0 ? 34 : 48), body (14.0f), on ? ink : (n >= 0 ? muted : amber), juce::Justification::centredRight);
+                const Colour c = on ? ink : (live ? text : dim);
+                if (ex && r.getHeight() > 38) { auto up = t.removeFromTop (t.getHeight() * 0.54f); write (g, drumName (i), up.withTrimmedTop (4), bold (15.0f), c); write (g, roles()[(size_t) x->role].name, t.withTrimmedBottom (4), body (12.5f), on ? ink.withAlpha (0.75f) : (x->role ? muted : amber)); }
+                else write (g, drumName (i), t, bold (15.0f), c);
+            }
+            if (picking && isExtra())
+            {
+                for (int i = 1; i < (int) roles().size(); ++i)
+                {
+                    auto r = roleCell (i - 1); const bool on = extra().role == i;
+                    g.setColour (on ? purple : raised); g.fillRoundedRectangle (r, 5); write (g, roles()[(size_t) i].name, r.reduced (10, 0), bold (14.0f), on ? ink : text);
+                }
+                return;
+            }
+            for (int i = 0; i < padCols * padRows; ++i)
+            {
+                const int n = firstPad + i; auto r = padCell (i); juce::StringArray who;
+                for (int v = 0; v < kOutputs; ++v) if (v < kBasics ? k.notes[(size_t) v] == n : (k.extras[(size_t) (v - kBasics)].on && k.extras[(size_t) (v - kBasics)].note == n)) who.add (drumName (v));
+                const bool on = n == note();
+                g.setColour (on ? purple : (who.isEmpty() ? raised.darker (0.25f) : deep)); g.fillRoundedRectangle (r, 5);
+                auto t = r.reduced (4, 3);
+                write (g, noteName (n, o.p.noteNamesC3), t.removeFromTop (t.getHeight() * 0.48f), bold (13.0f), on ? ink : (who.isEmpty() ? muted : lilac));
+                if (! who.isEmpty()) { g.setColour (on ? ink : text); g.setFont (body (11.0f)); g.drawFittedText (who.size() > 1 ? who[0] + " +" + String (who.size() - 1) : who[0], t.toNearestInt(), juce::Justification::centredLeft, 1, 0.75f); }
+            }
+        }
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            for (int i = 0; i < kOutputs; ++i) if (drumCell (i).contains (e.position))
+            {
+                const bool ex = i >= kBasics;
+                if (ex && ! o.p.kit().extras[(size_t) (i - kBasics)].name.empty() && e.position.x > drumCell (i).getRight() - 48) { sel = i; toggle (i - kBasics); resized(); return; }
+                choose (i);
+                if (ex && extra().name.empty()) askName();
+                return;
+            }
+            if (picking && isExtra())
+            {
+                for (int i = 1; i < (int) roles().size(); ++i) if (roleCell (i - 1).contains (e.position))
+                { const int s = sel - kBasics; o.p.editKit ([s, i] (Kit& k) { k.extras[(size_t) s].role = i; }); picking = false; plays.set (false); refresh(); o.grooveView.repaint(); return; }
+                return;
+            }
+            for (int i = 0; i < padCols * padRows; ++i) if (padCell (i).contains (e.position)) { audition (firstPad + i); if (! isExtra() || ! extra().name.empty()) assign (firstPad + i); return; }
+        }
+    } kitMap { *this };
+
+    // ============================================================ whole set-ups
+    struct Setups : juce::Component
+    {
+        Page& o; PresetList list; bool armed = false; juce::ValueTree before;
+        Button load { "Load", Button::Solid }, saveNew { "Save current as new", Button::Solid }, update { "Update with current" }, rename { "Rename" }, remove { "Delete" }, undo { "Undo last load" }, fresh { "Start fresh" }, done { "Done", Button::Solid };
+        Choice what { "Loading a preset changes", { "Everything", "All but the kit map" } };
+        explicit Setups (Page& pg) : o (pg)
+        {
+            setTitle ("Presets");
+            for (auto* c : std::initializer_list<Component*> { &list, &load, &saveNew, &update, &rename, &remove, &undo, &fresh, &done, &what }) addAndMakeVisible (c);
+            list.empty = "No presets yet. Save the current set-up and it will be here in every project.";
+            list.onSelect = [this] { armed = false; buttons(); }; list.onOpen = [this] { load.onTap(); };
+            load.onTap = [this] { if (list.index < 0) return; keep(); if (o.p.loadSetup (list.chosen(), what.index == 0)) o.toast (list.chosen() + " loaded."); else o.toast ("Couldn't open that preset."); o.refresh(); refresh(); };
+            saveNew.onTap = [this] { o.sheet.open ("NAME THIS PRESET", {}, {}, [this] (String n) { n = o.unused (n, list.items); o.toast (o.p.saveSetup (n) ? "Preset saved." : "Couldn't save here."); o.refresh(); refresh(); }); };
+            update.onTap = [this] { if (list.index >= 0) o.toast (o.p.saveSetup (list.chosen()) ? "Preset updated." : "Couldn't save here."); refresh(); };
+            rename.onTap = [this] { const auto from = list.chosen(); if (from.isEmpty()) return; o.sheet.open ("RENAME THIS PRESET", from, {}, [this, from] (String n) { if (! o.p.setups.rename (from, n)) o.toast ("That name is taken."); else if (o.p.setupName == from) o.p.setupName = n; o.refresh(); refresh(); }); };
+            remove.onTap = [this] { if (list.index < 0) return; if (! armed) { armed = true; buttons(); return; } armed = false; o.p.setups.remove (list.chosen()); list.index = -1; refresh(); };
+            undo.onTap = [this] { if (before.isValid()) { auto t = before; before = {}; o.p.bringBack (t); o.refresh(); refresh(); } };
+            fresh.onTap = [this] { keep(); o.p.startFresh(); o.refresh(); refresh(); o.toast ("Back to the factory slots. Undo last load brings yours back."); };
+            done.onTap = [this] { o.showSetups (false); };
+        }
+        void keep() { before = o.p.snapshot(); }
+        void buttons()
+        {
+            const bool any = list.index >= 0;
+            for (auto* b : { &load, &update, &rename, &remove }) { b->setEnabled (any); b->repaint(); }
+            remove.set (armed, armed ? "Tap again to delete" : "Delete"); undo.setEnabled (before.isValid()); undo.repaint();
+        }
+        void refresh() { list.set (o.p.setups.names(), o.p.setupName); buttons(); repaint(); }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14, 10); r.removeFromTop (46); done.setBounds (getWidth() - 104, 8, 90, 36);
+            auto side = r.removeFromRight (juce::jmin (330, r.getWidth() * 42 / 100)); r.removeFromRight (16); list.setBounds (r);
+            const int h = juce::jlimit (28, 44, (side.getHeight() - 60) / 8 - 6);
+            for (auto* c : std::initializer_list<Component*> { &saveNew, &load }) { c->setBounds (side.removeFromTop (h)); side.removeFromTop (6); }
+            what.setBounds (side.removeFromTop (h + 17)); side.removeFromTop (juce::jmin (16, h / 3));
+            auto pair = [&] (Button& a, Button& b) { auto l = side.removeFromTop (h); side.removeFromTop (6); a.setBounds (l.removeFromLeft (l.getWidth() / 2 - 3)); l.removeFromLeft (6); b.setBounds (l); };
+            update.setBounds (side.removeFromTop (h)); side.removeFromTop (6); pair (rename, remove); pair (undo, fresh);
+        }
+        void paint (Graphics& g) override
+        {
+            g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), 10); g.setColour (line); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 10, 1);
+            write (g, "PRESETS", { 14, 6, 120, 40 }, poster (30.0f), lilac);
+            write (g, "A preset is everything: all 20 slots, the pad, your kick and snare, and the kit map.", { 126, 8, (float) getWidth() - 240, 40 }, body (16.0f), text);
+        }
+    } presetsView { *this };
 
     // ============================================================ the rest
-    Button power { "" }, play { "Preview" }, fillNow { "Fill" }, mapBtn { "Kit map" };
+    Button power { "" }, play { "Preview" }, fillNow { "Fill" }, mapBtn { "Kit map" }, setupBtn { "Presets" };
     Button nameBtn { "" }, copyBtn { "Copy" }, pasteBtn { "Paste" }, everywhere { "Use in every slot" };
     Button shuffle { "Shuffle", Button::Solid }, back { "Back" };
     Pad pad;
     Knob swing { "Swing", 0.0f }, feel { "Feel", 0.5f, true }, human { "Humanize", 0.5f }, dyn { "Dynamics", 0.5f }, ghosts { "Ghosts", 0.5f }, hats { "Hats", 0.5f, true }, fillSize { "Fill level", 0.6f }, fillBusy { "Fill detail", 0.5f };
     Choice every { "Fill every", { "Off", "2", "4", "8", "16" } }, startAt { "Fill starts on beat", { "Auto", "1", "2", "3", "4" } }, hand { "Leading hand", { "Auto", "Hat", "Open", "Ride", "Crash", "Toms" } },
            time { "Time", { "Half", "Normal", "Double" } }, grid { "Swing on", { "8ths", "16ths" } }, crash { "Crash after fill", { "Off", "On" } }, barsPick { "", { "1", "2", "4", "8", "16" } };
-    MidiDrag drag; bool dragging = false; Rectangle<int> dragArea, logoArea, infoArea, macroArea;
-    int bars = 8, infoBpm = 0; bool infoPlaying = false;
+    MidiDrag drag; bool dragging = false; Rectangle<int> dragArea, logoArea, barsLabel, macroArea;
+    String message; int messageTicks = 0;
 
     explicit Page (Drm3rProcessor& proc) : p (proc)
     {
-        for (auto* c : std::initializer_list<Component*> { &slots, &genres, &drummers, &patterns, &grooveView, &power, &play, &fillNow, &mapBtn, &nameBtn, &copyBtn, &pasteBtn, &everywhere, &shuffle, &back,
+        for (auto* c : std::initializer_list<Component*> { &slots, &genres, &drummers, &patterns, &grooveView, &power, &play, &fillNow, &mapBtn, &setupBtn, &nameBtn, &copyBtn, &pasteBtn, &everywhere, &shuffle, &back,
                   &pad, &swing, &feel, &human, &dyn, &ghosts, &hats, &fillSize, &fillBusy, &every, &startAt, &hand, &time, &grid, &crash, &barsPick, &drag }) addAndMakeVisible (c);
-        addChildComponent (kitMap); addChildComponent (rename);
+        addChildComponent (kitMap); addChildComponent (presetsView); addChildComponent (sheet);
         nameBtn.size = 18.0f; nameBtn.hint = "Rename"; everywhere.size = 13.5f;
 
         power.onTap = [this] { p.setPower (! p.power()); refresh(); };
         play.onTap = [this] { p.player.preview = ! p.player.preview; };
         fillNow.onTap = [this] { p.player.requestFill = true; };
-        mapBtn.onTap = [this] { showMap (! kitMap.isVisible()); };
+        mapBtn.onTap = [this] { showMap (! kitMap.isVisible()); }; setupBtn.onTap = [this] { showSetups (! presetsView.isVisible()); };
         nameBtn.onTap = [this] { startRename(); };
         copyBtn.onTap = [this] { clipboard = p.current(); hasClip = true; pasteBtn.setEnabled (true); pasteBtn.repaint(); };
         pasteBtn.onTap = [this] { if (hasClip) { p.edit ([this] (Slot& s) { const auto n = s.name; s = clipboard; s.name = n; }); refresh(); } };
@@ -544,31 +709,56 @@ struct Drm3rEditor::Page : juce::Component
         time.onPick = [this] (int i) { p.edit ([i] (Slot& s) { s.time = (TimeFeel) i; }); refresh(); };
         grid.onPick = [this] (int i) { p.edit ([i] (Slot& s) { s.swing8 = i == 0; }); refresh(); };
         crash.onPick = [this] (int i) { p.edit ([i] (Slot& s) { s.crash = i == 1; }); refresh(); };
-        barsPick.index = 3; barsPick.onPick = [this] (int i) { bars = 1 << i; repaint(); };
+        barsPick.onPick = [this] (int i) { p.dragBars = 1 << i; p.globalsChanged(); repaint(); };
         drag.setTitle ("Drag MIDI to track");
-        drag.makeFile = [this] { return p.writeMidi (p.selectedSlot(), bars); };
+        drag.makeFile = [this] { return p.writeMidi (p.selectedSlot(), p.dragBars); };
         drag.onActive = [this] (bool d) { dragging = d; repaint (dragArea); };
         refresh();
     }
 
-    void showMap (bool on) { if (! on && kitMap.learn) kitMap.learnBtn.onTap(); kitMap.setVisible (on); mapBtn.set (on); kitMap.refresh(); if (on) kitMap.toFront (false); }
-    void startRename() { rename.box.setText (utf (p.current().name)); rename.setVisible (true); rename.toFront (false); rename.box.selectAll(); }
+    void showMap (bool on)
+    {
+        if (on) showSetups (false);
+        else if (kitMap.learn) kitMap.learnBtn.onTap();
+        kitMap.setVisible (on); mapBtn.set (on); kitMap.refresh(); if (on) { kitMap.resized(); kitMap.toFront (false); }
+    }
+    void showSetups (bool on)
+    {
+        if (on) showMap (false);
+        presetsView.setVisible (on); setupBtn.set (on); if (on) { presetsView.refresh(); presetsView.toFront (false); }
+    }
+    void startRename()
+    {
+        sheet.open ("NAME THIS SLOT", utf (p.current().name), { "Intro", "Verse", "Pre-Chorus", "Chorus", "Post-Chorus", "Bridge", "Breakdown", "Build", "Solo", "Half-Time", "Drop", "Outro" },
+                    [this] (String n) { p.edit ([&] (Slot& s) { s.name = n.toStdString(); }); refresh(); });
+    }
+    // saving as new never overwrites: "Verse kit" becomes "Verse kit 2"
+    static String unused (const String& name, const juce::StringArray& taken)
+    {
+        String n = name;
+        for (int i = 2; taken.contains (n, true); ++i) n = name + " " + String (i);
+        return n;
+    }
+    void toast (const String& m) { message = m; messageTicks = 75; repaint(); }
 
     void refresh()
     {
         const auto& s = p.current();
         const bool on = p.power();
-        if (power.on != on) repaint(); power.set (on, on ? "Drummer on" : "Drummer off"); fillNow.setEnabled (on); play.setEnabled (on); fillNow.repaint(); play.repaint();
+        power.set (on, on ? "Drummer on" : "Drummer off"); fillNow.setEnabled (on); play.setEnabled (on); fillNow.repaint(); play.repaint();
         nameBtn.set (false, noteName (p.player.baseNote + p.selectedSlot(), p.noteNamesC3) + "   " + utf (s.name));
         shuffle.set (false, s.shuffle > 0 ? "Shuffle " + String (s.shuffle) : "Shuffle"); back.setEnabled (s.shuffle > 0); back.repaint();
         pad.set (s.complexity, s.intensity);
         swing.set (s.swing); feel.set (s.feel); human.set (s.humanize); dyn.set (s.dynamics); ghosts.set (s.ghosts); hats.set (s.hats); fillSize.set (s.fillIntensity); fillBusy.set (s.fillComplexity);
         every.set (s.fillEvery == 0 ? 0 : (s.fillEvery <= 2 ? 1 : (s.fillEvery <= 4 ? 2 : (s.fillEvery <= 8 ? 3 : 4)))); startAt.set (s.fillStart); hand.set ((int) s.hands); time.set ((int) s.time); grid.set (s.swing8 ? 0 : 1); crash.set (s.crash ? 1 : 0);
+        setupBtn.set (presetsView.isVisible(), p.setupName.isEmpty() ? "Presets" : p.setupName);
+        barsPick.set (p.dragBars >= 16 ? 4 : (p.dragBars >= 8 ? 3 : (p.dragBars >= 4 ? 2 : (p.dragBars >= 2 ? 1 : 0))));
         patterns.update();
         for (auto* c : std::initializer_list<Component*> { &genres, &drummers, &grooveView, &slots }) c->repaint();
         for (auto* c : std::initializer_list<Component*> { &genres, &drummers, &patterns, &grooveView, &slots, &pad }) c->setAlpha (on ? 1.0f : 0.45f);
         if (kitMap.isVisible()) kitMap.refresh();
-        repaint (dragArea);
+        if (presetsView.isVisible()) presetsView.refresh();
+        repaint();
     }
 
     void tick()
@@ -582,23 +772,27 @@ struct Drm3rEditor::Page : juce::Component
         play.set (pl.preview, pl.preview ? "Stop" : "Preview");
         play.setAlpha (p.hostPlaying ? 0.4f : 1.0f);
         if (p.power() != power.on) refresh();
-        const int bpm = juce::roundToInt (p.hostBpm.load()); const bool hp = p.hostPlaying;
-        if (bpm != infoBpm || hp != infoPlaying) { infoBpm = bpm; infoPlaying = hp; repaint (infoArea); }
+        if (messageTicks > 0 && --messageTicks == 0) repaint();
         kitMap.tick();
     }
 
     void paint (Graphics& g) override
     {
         write (g, "DRM3R", logoArea.toFloat(), poster ((float) logoArea.getHeight() * 1.02f), purple);
-        const auto& G = genre (p.current().genre);
-        if (! p.power()) write (g, "Drummer off. Your own MIDI plays straight through.", infoArea.toFloat(), body (15.0f), lilac, juce::Justification::centredRight);
-        else write (g, String (infoBpm) + " BPM   " + String (G.name) + " sits well around " + String (G.bpm), infoArea.toFloat(), body (14.0f), muted, juce::Justification::centredRight);
         g.setColour (panel); g.fillRoundedRectangle (macroArea.toFloat(), 10.0f);
         auto d = dragArea.toFloat(); g.setColour (dragging ? lilac : purple); g.fillRoundedRectangle (d, 8.0f);
-        for (int i = 0; i < 6; ++i) { g.setColour (ink.withAlpha (0.55f)); g.fillEllipse (d.getX() + 16 + (float) (i % 2) * 8, d.getCentreY() - 10 + (float) (i / 2) * 8, 4, 4); }
-        write (g, "Hold and drag " + utf (p.current().name) + " to a track", d.withTrimmedLeft (44).withTrimmedRight (120), bold (17.0f), ink);
-        write (g, bars == 1 ? "bar" : "bars", barsLabel.toFloat(), body (14.0f), muted);
-        write (g, "Tap to share", d.withTrimmedRight (16), body (14.0f), ink.withAlpha (0.75f), juce::Justification::centredRight);
+        for (int i = 0; i < 6; ++i) { g.setColour (ink.withAlpha (0.55f)); g.fillEllipse (d.getX() + 14 + (float) (i % 2) * 8, d.getCentreY() - 10 + (float) (i / 2) * 8, 4, 4); }
+        auto t = d.withTrimmedLeft (40).withTrimmedRight (12);
+        if (d.getWidth() > 330) write (g, "tap to share", t.removeFromRight (78), body (13.5f), ink.withAlpha (0.75f), juce::Justification::centredRight);
+        write (g, "Drag " + utf (p.current().name) + " to a track", t, bold (17.0f), ink);
+        write (g, p.dragBars == 1 ? "bar" : "bars", barsLabel.toFloat(), body (13.5f), muted);
+    }
+    void paintOverChildren (Graphics& g) override
+    {
+        if (messageTicks <= 0) return;
+        const float w = juce::GlyphArrangement::getStringWidth (bold (16.0f), message) + 44.0f;
+        auto c = Rectangle<float> (w, 42).withCentre ({ (float) getWidth() * 0.5f, (float) getHeight() - 46.0f });
+        g.setColour (purple); g.fillRoundedRectangle (c, 10); write (g, message, c, bold (16.0f), ink, juce::Justification::centred);
     }
 
     // ------------------------------------------------------------ layout, three shapes
@@ -613,13 +807,20 @@ struct Drm3rEditor::Page : juce::Component
     }
     Shape shape = Landscape;
 
+    // Everything you reach for first sits in the top strip: many hosts open a plugin small and show only that.
     void header (Rectangle<int> r)
     {
-        logoArea = r.removeFromLeft (112); r.removeFromLeft (8);
-        power.setBounds (r.removeFromLeft (128).reduced (0, 3)); r.removeFromLeft (8);
-        play.setBounds (r.removeFromLeft (92).reduced (0, 3)); r.removeFromLeft (8);
-        fillNow.setBounds (r.removeFromLeft (64).reduced (0, 3)); r.removeFromLeft (8);
-        mapBtn.setBounds (r.removeFromRight (100).reduced (0, 3)); r.removeFromRight (14); infoArea = r;
+        logoArea = r.removeFromLeft (112); r.removeFromLeft (6);
+        auto buttons = r;
+        if (shape == Portrait) { r = r.removeFromTop (44); buttons = getLocalBounds().reduced (12, 8).withTrimmedTop (50).withHeight (40); logoArea.setHeight (44); }
+        else buttons = r.removeFromRight (shape == Strip ? 620 : 470);
+        if (shape != Portrait) r.removeFromRight (12);
+        barsLabel = r.removeFromRight (30); r.removeFromRight (5); barsPick.setBounds (r.removeFromRight (176).reduced (0, 4)); r.removeFromRight (8);
+        dragArea = r; drag.setBounds (r);
+
+        const int gap = 6, w = buttons.getWidth() - 4 * gap; const int parts[] = { 27, 18, 12, 25, 18 };
+        Button* b[] = { &power, &play, &fillNow, &setupBtn, &mapBtn };
+        for (int i = 0; i < 5; ++i) { b[i]->setBounds (buttons.removeFromLeft (i == 4 ? buttons.getWidth() : w * parts[i] / 100).reduced (0, 3)); buttons.removeFromLeft (gap); }
     }
     void slotTools (Rectangle<int> r)
     {
@@ -629,8 +830,6 @@ struct Drm3rEditor::Page : juce::Component
         pasteBtn.setBounds (r.removeFromRight (60)); r.removeFromRight (6); copyBtn.setBounds (r.removeFromRight (60)); r.removeFromRight (6);
         nameBtn.setBounds (r);
     }
-    void footer (Rectangle<int> r) { barsPick.setBounds (r.removeFromLeft (230).reduced (0, 5)); r.removeFromLeft (52); r.removeFromLeft (4); dragArea = r; drag.setBounds (r); barsLabel = { barsPick.getRight() + 8, r.getY(), 46, r.getHeight() }; }
-    Rectangle<int> barsLabel;
     void knobs (Rectangle<int> r) { Knob* k[] = { &swing, &feel, &human, &dyn, &ghosts, &hats, &fillSize, &fillBusy }; const int w = r.getWidth() / 4, h = r.getHeight() / 2; for (int i = 0; i < 8; ++i) k[i]->setBounds (r.getX() + (i % 4) * w, r.getY() + (i / 4) * h, w, h - 3); }
     void choices (Rectangle<int> r)
     {
@@ -642,15 +841,14 @@ struct Drm3rEditor::Page : juce::Component
     void resized() override
     {
         auto r = getLocalBounds().reduced (12, 8);
-        header (r.removeFromTop (44)); r.removeFromTop (6);
-        rename.setBounds (getLocalBounds());
+        header (r.removeFromTop (shape == Portrait ? 90 : 44)); r.removeFromTop (6);
+        sheet.setBounds (getLocalBounds());
         grooveView.labelW = shape == Strip ? 122.0f : 142.0f;
 
         if (shape == Landscape)
         {
             slots.columns = 10; slots.setBounds (r.removeFromTop (82)); r.removeFromTop (8);
-            footer (r.removeFromBottom (48)); r.removeFromBottom (8);
-            kitMap.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r);
             auto left = r.removeFromLeft (268); r.removeFromLeft (14);
             genres.setBounds (left.removeFromTop (juce::jlimit (220, 300, left.getHeight() * 41 / 100))); left.removeFromTop (8); drummers.setBounds (left);
             macroArea = r.removeFromRight (316); r.removeFromRight (14); auto m = macroArea.reduced (12, 10);
@@ -662,8 +860,7 @@ struct Drm3rEditor::Page : juce::Component
         else if (shape == Portrait)
         {
             slots.columns = 10; slots.setBounds (r.removeFromTop (84)); r.removeFromTop (8);
-            footer (r.removeFromBottom (50)); r.removeFromBottom (8);
-            kitMap.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r);
             const int free = r.getHeight();
             auto a = r.removeFromTop (free * 20 / 100); genres.setBounds (a.removeFromLeft (a.getWidth() * 46 / 100)); a.removeFromLeft (14); drummers.setBounds (a); r.removeFromTop (8);
             slotTools (r.removeFromTop (36)); r.removeFromTop (8);
@@ -674,8 +871,7 @@ struct Drm3rEditor::Page : juce::Component
         else
         {
             slots.columns = 20; slots.setBounds (r.removeFromTop (46)); r.removeFromTop (6);
-            footer (r.removeFromBottom (46)); r.removeFromBottom (6);
-            kitMap.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r);
             genres.setBounds (r.removeFromLeft (206)); r.removeFromLeft (10); drummers.setBounds (r.removeFromLeft (206)); r.removeFromLeft (12);
             macroArea = r.removeFromRight (530); r.removeFromRight (12); auto m = macroArea.reduced (12, 8);
             choices (m.removeFromRight (232)); m.removeFromRight (10); pad.setBounds (m.removeFromTop (m.getHeight() / 2 - 14)); m.removeFromTop (4); knobs (m);

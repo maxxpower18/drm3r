@@ -14,11 +14,14 @@ Drm3rProcessor::Drm3rProcessor()
     for (auto* p : getParameters()) p->addListener (this);
     in.reserve (1024);
     out.reserve (4096);
+    for (auto& s : soundFor) s = -1;
     defaults();
+    startTimerHz (4);
 }
 
 Drm3rProcessor::~Drm3rProcessor()
 {
+    stopTimer();
     cancelPendingUpdate();
     for (auto* p : getParameters()) p->removeListener (this);
 }
@@ -46,13 +49,33 @@ void Drm3rProcessor::defaults()
 void Drm3rProcessor::renderSlot (int i)
 {
     auto a = std::make_unique<SlotAudio>();
-    a->main = perform (slots[(size_t) i]);
-    a->fill = performFills (slots[(size_t) i]);
+    a->main = perform (slots[(size_t) i], kCycleBars, renderedBpm);
+    a->fill = performFills (slots[(size_t) i], renderedBpm);
     shown[(size_t) i] = a->main;
     player.setSlot (i, std::move (a));
 }
 
-void Drm3rProcessor::changed() { updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true)); }
+// Telling the host about every pixel of a knob movement would swamp it, so changes are collected here.
+// Drummers also play differently at different tempos: follow the song when it moves.
+void Drm3rProcessor::timerCallback()
+{
+    const double bpm = hostBpm;
+    if (std::abs (bpm - renderedBpm) > renderedBpm * 0.02)
+    {
+        renderedBpm = bpm;
+        for (int i = 0; i < kNumSlots; ++i) renderSlot (i);
+        ++stateVersion;
+    }
+    if (standalone)
+        for (int n = 0; n < 128; ++n)
+        {
+            int v = -1;
+            for (int e = 0; e < kExtras; ++e) if (const auto& x = drums.extras[(size_t) e]; x.on && x.note == n && x.role > 0) v = roles()[(size_t) x.role].voice;
+            for (int b = 0; b < kBasics; ++b) if (drums.notes[(size_t) b] == n) v = basicVoice (b);
+            soundFor[(size_t) n] = v >= PulseBeat ? (int) Shaker : v;
+        }
+    if (dirty) { dirty = false; updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true)); }
+}
 
 void Drm3rProcessor::select (int i, bool cue)
 {
@@ -67,13 +90,6 @@ void Drm3rProcessor::setPower (bool on)
     if (onParam->get() != on) onParam->setValueNotifyingHost (on ? 1.0f : 0.0f);
 }
 
-void Drm3rProcessor::setMap (int v, int note) { player.map[(size_t) v] = juce::jlimit (0, 127, note); changed(); }
-void Drm3rProcessor::usePreset (int p)
-{
-    const auto& m = mapPresets()[(size_t) p].map;
-    for (int v = 0; v < NumVoices; ++v) player.map[(size_t) v] = m[(size_t) v];
-    changed();
-}
 
 void Drm3rProcessor::parameterValueChanged (int index, float value)
 {
@@ -88,6 +104,15 @@ void Drm3rProcessor::parameterValueChanged (int index, float value)
 
 void Drm3rProcessor::handleAsyncUpdate()
 {
+    juce::ValueTree late;
+    { const juce::ScopedLock l (stateLock); std::swap (late, incoming); }
+    if (late.isValid())
+    {
+        setupName = late.getProperty ("setup").toString();
+        kitPresetName = late.getProperty ("kitName").toString();
+        restore (late, true);
+        return;
+    }
     const int s = slotFromHost.exchange (-1);
     if (s >= 0) { selected = s; ++stateVersion; }
     if (restored.exchange (false))
@@ -102,10 +127,8 @@ void Drm3rProcessor::handleAsyncUpdate()
 juce::File Drm3rProcessor::writeMidi (int i, int bars)
 {
     const auto& s = slots[(size_t) i];
-    NoteMap map;
-    for (int v = 0; v < NumVoices; ++v) map[(size_t) v] = player.map[(size_t) v];
     const auto label = juce::String::fromUTF8 (s.name.c_str());
-    const auto bytes = midiFile (shown[(size_t) i], bars, hostBpm, map, player.outChannel, player.velMin, player.velMax, s.name);
+    const auto bytes = midiFile (shown[(size_t) i], bars, hostBpm, viewOf (drums), s.name);
     auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("DRM3R");
     dir.createDirectory();
     auto file = dir.getChildFile (juce::File::createLegalFileName ("DRM3R " + label + " " + juce::String (bars) + (bars == 1 ? " bar" : " bars")) + ".mid");
@@ -113,7 +136,7 @@ juce::File Drm3rProcessor::writeMidi (int i, int bars)
     return file;
 }
 
-void Drm3rProcessor::prepareToPlay (double sr, int) { if (standalone) kit.prepare (sr); }
+void Drm3rProcessor::prepareToPlay (double sr, int) { if (standalone) sounds.prepare (sr); }
 
 void Drm3rProcessor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi)
 {
@@ -164,16 +187,15 @@ void Drm3rProcessor::processBlock (juce::AudioBuffer<float>& audio, juce::MidiBu
         const juce::uint8 b[3] = { (juce::uint8) ((e.velocity > 0 ? 0x90 : 0x80) | (e.channel - 1)), (juce::uint8) e.note, (juce::uint8) e.velocity };
         midi.addEvent (b, 3, juce::jlimit (0, juce::jmax (0, n - 1), e.sample));
         if (standalone && e.velocity > 0)
-            for (int v = 0; v < NumVoices; ++v)
-                if (player.map[(size_t) v] == e.note) { kit.hit (v, e.velocity, e.sample); break; }
+            if (const int v = soundFor[(size_t) e.note]; v >= 0) sounds.hit (v, e.velocity, e.sample);
     }
-    if (standalone && audio.getNumChannels() > 0) kit.render (audio);
+    if (standalone && audio.getNumChannels() > 0) sounds.render (audio);
 }
 
 // ---------------------------------------------------------------- saving
 namespace
 {
-const juce::Identifier tRoot ("DRM3R"), tSlot ("SLOT"), tMap ("MAP");
+const juce::Identifier tRoot ("DRM3R"), tSlot ("SLOT"), tMap ("MAP"), tKit ("KIT"), tExtra ("EXTRA");
 
 juce::String stepsToText (const std::array<uint8_t, kSeqSteps>& s) { juce::String t; for (auto v : s) t << (int) v; return t; }
 void textToSteps (const juce::String& t, std::array<uint8_t, kSeqSteps>& s) { for (int i = 0; i < kSeqSteps; ++i) s[(size_t) i] = (uint8_t) juce::jlimit (0, 3, i < t.length() ? (int) (t[i] - '0') : 0); }
@@ -207,59 +229,156 @@ Slot load (const juce::ValueTree& t)
     textToSteps (t.getProperty ("kickSteps", "").toString(), s.kickSteps); textToSteps (t.getProperty ("snareSteps", "").toString(), s.snareSteps);
     return s;
 }
+
+juce::ValueTree saveDrums (const Kit& k)
+{
+    juce::ValueTree t (tKit);
+    for (int i = 0; i < kBasics; ++i) t.setProperty ("n" + juce::String (i), k.notes[(size_t) i], nullptr);
+    t.setProperty ("channel", k.channel, nullptr); t.setProperty ("velMin", k.velMin, nullptr); t.setProperty ("velMax", k.velMax, nullptr);
+    for (const auto& x : k.extras)
+    {
+        juce::ValueTree e (tExtra);
+        e.setProperty ("name", juce::String::fromUTF8 (x.name.c_str()), nullptr); e.setProperty ("on", x.on, nullptr); e.setProperty ("note", x.note, nullptr); e.setProperty ("role", x.role, nullptr);
+        t.appendChild (e, nullptr);
+    }
+    return t;
+}
+Kit loadDrums (const juce::ValueTree& t)
+{
+    Kit k;
+    for (int i = 0; i < kBasics; ++i) k.notes[(size_t) i] = juce::jlimit (0, 127, (int) t.getProperty ("n" + juce::String (i), k.notes[(size_t) i]));
+    k.channel = juce::jlimit (1, 16, (int) t.getProperty ("channel", 10));
+    k.velMin = juce::jlimit (1, 126, (int) t.getProperty ("velMin", 1)); k.velMax = juce::jlimit (k.velMin + 1, 127, (int) t.getProperty ("velMax", 127));
+    int i = 0;
+    for (const auto& e : t)
+        if (e.hasType (tExtra) && i < kExtras)
+            k.extras[(size_t) i++] = { e.getProperty ("name").toString().toStdString(), (bool) e.getProperty ("on", false), juce::jlimit (-1, 127, (int) e.getProperty ("note", -1)),
+                                       juce::jlimit (0, (int) roles().size() - 1, (int) e.getProperty ("role", 0)) };
+    return k;
+}
 }
 
-void Drm3rProcessor::getStateInformation (juce::MemoryBlock& block)
+juce::ValueTree Drm3rProcessor::everything()
 {
     juce::ValueTree root (tRoot);
-    root.setProperty ("version", 1, nullptr);
+    root.setProperty ("version", 2, nullptr);
     {
         const juce::ScopedLock l (stateLock);
         for (const auto& s : slots) root.appendChild (save (s), nullptr);
         root.setProperty ("selected", selected, nullptr);
+        root.appendChild (saveDrums (drums), nullptr);
     }
     root.setProperty ("on", player.enabled.load(), nullptr);
     root.setProperty ("mode", player.mode.load(), nullptr);
     root.setProperty ("onBar", player.switchOnBar.load(), nullptr);
     root.setProperty ("base", player.baseNote.load(), nullptr);
-    root.setProperty ("channel", player.outChannel.load(), nullptr);
-    root.setProperty ("velMin", player.velMin.load(), nullptr);
-    root.setProperty ("velMax", player.velMax.load(), nullptr);
     root.setProperty ("c3", noteNamesC3, nullptr);
-    juce::ValueTree m (tMap);
-    for (int v = 0; v < NumVoices; ++v) m.setProperty ("v" + juce::String (v), player.map[(size_t) v].load(), nullptr);
-    root.appendChild (m, nullptr);
-    juce::MemoryOutputStream o (block, false);
-    root.writeToStream (o);
+    root.setProperty ("bars", dragBars, nullptr);
+    root.setProperty ("setup", setupName, nullptr);
+    root.setProperty ("kitName", kitPresetName, nullptr);
+    return root;
 }
 
-void Drm3rProcessor::setStateInformation (const void* data, int size)
+void Drm3rProcessor::getStateInformation (juce::MemoryBlock& block)
 {
-    const auto root = juce::ValueTree::readFromData (data, (size_t) size);
-    if (! root.hasType (tRoot)) return;
+    juce::MemoryOutputStream o (block, false);
+    {
+        const juce::ScopedLock l (stateLock);
+        if (incoming.isValid()) { incoming.writeToStream (o); return; }
+    }
+    everything().writeToStream (o);
+}
+
+void Drm3rProcessor::restore (const juce::ValueTree& root, bool withKit)
+{
     {
         const juce::ScopedLock l (stateLock);
         int i = 0;
         for (const auto& c : root)
             if (c.hasType (tSlot) && i < kNumSlots) slots[(size_t) i++] = load (c);
         selected = juce::jlimit (0, kNumSlots - 1, (int) root.getProperty ("selected", 0));
+        if (withKit)
+        {
+            if (const auto k = root.getChildWithName (tKit); k.isValid()) drums = loadDrums (k);
+            else if (const auto m = root.getChildWithName (tMap); m.isValid())      // projects saved with version 1.0
+            {
+                drums = Kit();
+                for (int b = 0; b < kBasics; ++b)
+                {
+                    static const int old[kBasics] = { 0, 1, 4, 6, 8, 10, 14, 15, 17 };
+                    drums.notes[(size_t) b] = juce::jlimit (0, 127, (int) m.getProperty ("v" + juce::String (old[b]), drums.notes[(size_t) b]));
+                }
+                drums.channel = juce::jlimit (1, 16, (int) root.getProperty ("channel", 10));
+                drums.velMin = juce::jlimit (1, 126, (int) root.getProperty ("velMin", 1));
+                drums.velMax = juce::jlimit (drums.velMin + 1, 127, (int) root.getProperty ("velMax", 127));
+            }
+            player.setKit (viewOf (drums));
+        }
     }
     player.enabled = (bool) root.getProperty ("on", true);
     player.mode = juce::jlimit (0, 1, (int) root.getProperty ("mode", 0));
     player.switchOnBar = (bool) root.getProperty ("onBar", true);
     player.baseNote = juce::jlimit (0, 127 - Player::kStopOffset, (int) root.getProperty ("base", 48));
-    player.outChannel = juce::jlimit (1, 16, (int) root.getProperty ("channel", 10));
-    player.velMin = juce::jlimit (1, 126, (int) root.getProperty ("velMin", 1));
-    player.velMax = juce::jlimit (player.velMin.load() + 1, 127, (int) root.getProperty ("velMax", 127));
     noteNamesC3 = root.getProperty ("c3", true);
-    if (const auto m = root.getChildWithName (tMap); m.isValid())
-        for (int v = 0; v < NumVoices; ++v)
-            player.map[(size_t) v] = juce::jlimit (0, 127, (int) m.getProperty ("v" + juce::String (v), player.map[(size_t) v].load()));
+    dragBars = juce::jlimit (1, 16, (int) root.getProperty ("bars", 8));
 
     // rendering touches what the screen reads, so it happens on the message thread
     restored = true;
-    if (juce::MessageManager::existsAndIsCurrentThread()) { cancelPendingUpdate(); handleAsyncUpdate(); }
-    else triggerAsyncUpdate();
+    cancelPendingUpdate();
+    handleAsyncUpdate();
+}
+
+void Drm3rProcessor::setStateInformation (const void* data, int size)
+{
+    const auto root = juce::ValueTree::readFromData (data, (size_t) size);
+    if (! root.hasType (tRoot)) return;
+    if (! juce::MessageManager::existsAndIsCurrentThread())
+    {
+        { const juce::ScopedLock l (stateLock); incoming = root; }
+        triggerAsyncUpdate();
+        return;
+    }
+    setupName = root.getProperty ("setup").toString();
+    kitPresetName = root.getProperty ("kitName").toString();
+    restore (root, true);
+}
+
+// ---------------------------------------------------------------- presets
+bool Drm3rProcessor::saveKit (const juce::String& name)
+{
+    if (! kitPresets.save (name, saveDrums (drums))) return false;
+    kitPresetName = name; changed(); return true;
+}
+bool Drm3rProcessor::loadKit (const juce::String& name)
+{
+    const auto t = kitPresets.load (name);
+    if (! t.hasType (tKit)) return false;
+    kitPresetName = name;
+    editKit ([&t] (Kit& k) { k = loadDrums (t); });
+    return true;
+}
+bool Drm3rProcessor::saveSetup (const juce::String& name)
+{
+    const auto before = setupName;
+    setupName = name;
+    if (! setups.save (name, everything())) { setupName = before; return false; }
+    ++stateVersion; changed(); return true;
+}
+bool Drm3rProcessor::loadSetup (const juce::String& name, bool withKit)
+{
+    const auto t = setups.load (name);
+    if (! t.hasType (tRoot)) return false;
+    setupName = name;
+    if (withKit) kitPresetName = t.getProperty ("kitName").toString();
+    const bool on = player.enabled;
+    restore (t, withKit);
+    setPower (on);                  // loading sounds never turns the drummer on or off behind your back
+    changed(); return true;
+}
+void Drm3rProcessor::startFresh()
+{
+    { const juce::ScopedLock l (stateLock); defaults(); }
+    setupName.clear(); select (1, true); ++stateVersion; changed();
 }
 
 juce::AudioProcessorEditor* Drm3rProcessor::createEditor() { return new Drm3rEditor (*this); }

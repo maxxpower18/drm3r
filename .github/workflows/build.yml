@@ -90,6 +90,9 @@ jobs:
           xcrun simctl io "$DEV" screenshot shots/auv3.png; xcrun simctl io "$DEV" screenshot shots/home.png || true
           grep SIMHOST shots/host.log || cat shots/host.log
           cp ~/Library/Logs/DiagnosticReports/*DRM3R* shots/ 2>/dev/null || true
+          # the plugin must be able to keep presets inside its sandbox
+          find ~/Library/Developer/CoreSimulator/Devices/$DEV/data/Containers/Data -type d -path "*DRM3R/*" | sed 's/.*Containers/Containers/' | tee shots/preset-folders.txt
+          grep -q "PluginKitPlugin.*Kit Maps" shots/preset-folders.txt
           grep -q "SIMHOST PASS" shots/host.log
       - uses: actions/upload-artifact@v4
         if: always()

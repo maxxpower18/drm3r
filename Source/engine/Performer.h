@@ -18,6 +18,6 @@ Lanes parse (const PatternDef&);                // throws std::runtime_error if 
 Lanes groove (const Slot&);                     // the pattern as this drummer plays it, after shuffles
 std::vector<uint8_t> grooveToSteps (const Slot&, bool snare, int seqBars);  // for "copy from pattern"
 
-Performance perform (const Slot&, int bars = kCycleBars);
-Performance performFills (const Slot&);         // 4 bars, each one a full-bar fill
+Performance perform (const Slot&, int bars = kCycleBars, double bpm = 120.0);      // tempo shapes sticking, swing and touch
+Performance performFills (const Slot&, double bpm = 120.0);         // 4 bars, each one a full-bar fill
 } // namespace drm

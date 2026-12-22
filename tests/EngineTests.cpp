@@ -75,19 +75,21 @@ static void playable()
 {
     int worst = 0; long notes = 0;
     for (int g = 0; g < kNumGenres; ++g) for (int d = 0; d < 3; ++d) for (int p = 0; p < 25; ++p)
-        for (float x : { 0.0f, 0.5f, 1.0f })
+        for (float x : { 0.0f, 0.5f, 1.0f }) for (double bpm : { 70.0, 125.0, 200.0 })
         {
             Slot s = slotFor (g, d, p);
             s.complexity = s.fillComplexity = s.ghosts = x;
-            const auto perf = perform (s);
+            const auto perf = perform (s, kCycleBars, bpm);
             notes += (long) perf.notes.size();
-            CHECK (perf.notes.size() > 4 || p == 9, "%s d%d p%d nearly empty", genre (g).name, d, p);
+            int real = 0; for (const auto& n : perf.notes) real += n.voice < PulseBeat;
+            CHECK (real > 4, "%s d%d p%d nearly empty", genre (g).name, d, p);
             if (genre (g).drummers[(size_t) d].machine) continue;
             std::map<long, std::set<int>> at;
             for (const auto& n : perf.notes)
             {
                 CHECK (n.vel >= 1 && n.vel <= 127, "velocity %d", n.vel);
                 CHECK (std::abs (n.ms) <= 70.1f, "timing %f", (double) n.ms);
+                if (n.voice >= PulseBeat) continue;
                 const int piece = pieceOf (n.voice);
                 if (piece != PieceKick && piece != PiecePerc && n.voice != HatPedal) at[std::lround (n.beat * 960)].insert (n.voice);
             }
@@ -129,12 +131,13 @@ static void dynamics()
     auto avg = [] (const Performance& p) { double t = 0; for (auto& x : p.notes) t += x.vel; return t / (double) p.notes.size(); };
     s.intensity = 0.1f; const double soft = avg (perform (s)); s.intensity = 0.95f; const double loud = avg (perform (s));
     CHECK (loud - soft > 30, "intensity does little: %.1f to %.1f", soft, loud);
+    CHECK (loud - soft > 35, "pad height does too little");
     s.intensity = 0.62f; s.humanize = 0;
     float ms = 0; for (auto& x : perform (s).notes) ms = std::max (ms, std::abs (x.ms));
     CHECK (ms < 6.0f, "humanize 0 still loose: %f ms", (double) ms);
     // complexity adds notes steadily
     s.humanize = 0.5f; size_t before = 0;
-    for (float x = 0; x <= 1.01f; x += 0.25f) { s.complexity = x; const size_t c = perform (s).notes.size(); std::printf ("  complexity %.2f -> %d notes\n", (double) x, (int) c); CHECK (c + 6 >= before, "complexity went backwards"); before = c; }
+    for (float x = 0; x <= 1.01f; x += 0.25f) { s.complexity = x; size_t c = 0; for (auto& n : perform (s).notes) c += n.voice < PulseBeat; std::printf ("  complexity %.2f -> %d notes\n", (double) x, (int) c); CHECK (c + 6 >= before, "complexity went backwards"); before = c; }
     // same settings, same performance
     CHECK (perform (s).notes.size() == perform (s).notes.size() && perform (s).notes[20].vel == perform (s).notes[20].vel, "not repeatable");
 }
@@ -162,11 +165,12 @@ struct Rig
 static void playback()
 {
     {   // what you hear is what you drag, whatever the buffer size
-        const Performance p = perform (slotFor (0, 0, 0));
+        const auto f = midiFile (perform (slotFor (0, 0, 0)), 16, 120, viewOf (Kit()), "x"); int written = 0;
+        for (size_t i = 22; i + 2 < f.size(); ++i) if (f[i] == 0x99 && f[i + 1] < 128 && f[i + 2] > 0 && f[i + 2] < 128) { ++written; i += 2; }
         for (int block : { 64, 512, 1024, 4096 })
         {
             Rig r; r.run (64.0, {}, block);
-            CHECK (std::abs (r.ons() - (int) p.notes.size()) <= 3, "block %d: played %d of %d notes", block, r.ons(), (int) p.notes.size());
+            CHECK (std::abs (r.ons() - written) <= 3, "block %d: played %d of %d notes", block, r.ons(), written);
         }
     }
     {   // every note on gets its note off
@@ -208,10 +212,57 @@ static void playback()
     }
 }
 
+static void kits()
+{
+    // a bare kit plays every groove using only its nine drums
+    const Kit bare; std::set<int> have (bare.notes.begin(), bare.notes.end());
+    for (int g = 0; g < kNumGenres; ++g) for (int d = 0; d < 3; ++d) for (int p = 0; p < 25; ++p)
+    {
+        int heard = 0;
+        for (const auto& n : perform (slotFor (g, d, p)).notes) route (viewOf (bare), n.voice, n.alt, n.vel, [&] (int note, int v, int) { ++heard; CHECK (have.count (note) == 1, "stray note %d", note); CHECK (v >= 1 && v <= 127, "vel %d", v); });
+        CHECK (heard > 8, "%s d%d p%d (%s) nearly silent on the basic kit: %d", genre (g).name, d, p, patternDef (slotFor (g, d, p)).name, heard);
+    }
+    // extras: off = silent; a shaker on 16ths plays in every groove; layers double the snare; claps go to a clap once there is one
+    Kit k; k.extras[0] = { "Shaker", true, 70, guessRole ("Shaker") }; k.extras[1] = { "Noise snare", true, 71, guessRole ("Noise snare") }; k.extras[2] = { "Claps", false, 39, guessRole ("Claps") };
+    auto count = [&] (int g, int p, int note) { int c = 0; Slot s = slotFor (g, 0, p); s.fillEvery = 0; for (const auto& n : perform (s).notes) route (viewOf (k), n.voice, n.alt, n.vel, [&] (int x, int, int) { c += x == note; }); return c; };
+    CHECK (count (0, 0, 70) == 256, "shaker 16ths: %d", count (0, 0, 70));
+    CHECK (count (0, 0, 71) == count (0, 0, 38), "snare layer");
+    CHECK (count (3, 1, 39) == 0, "an extra that is off made a sound"); const int before = count (3, 1, 38); k.extras[2].on = true;
+    CHECK (count (3, 1, 39) > 16, "claps"); CHECK (count (3, 1, 38) == before, "snare lost to the clap");
+    CHECK (std::string (roles()[(size_t) guessRole ("Cowbell")].name) == "Cowbell parts" && std::string (roles()[(size_t) guessRole ("Ride Bell")].name) == "Ride bell parts" && guessRole ("Bob") == 0
+           && std::string (roles()[(size_t) guessRole ("Side Stick")].name) == "Side stick parts", "name guessing");
+    CHECK (roles().size() == 21, "roles table");
+    for (int i = 0; i < (int) roles().size(); ++i) CHECK (roles()[(size_t) i].voice == roleVoice[i] && roles()[(size_t) i].layer == roleLayer[i], "role %d tables differ", i);
+}
+
+static void feel()
+{
+    // the pad never goes backwards or stalls for long, and both ends are worth going to
+    int stuck = 0;
+    for (int g = 0; g < kNumGenres; ++g) for (int d = 0; d < 3; ++d) for (int p = 0; p < 25; ++p)
+    {
+        Slot s = slotFor (g, d, p); s.fillEvery = 0; int last = -1, first = 0;
+        for (float x : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f })
+        {
+            s.complexity = x; int c = 0; for (auto& n : perform (s).notes) c += n.voice < PulseBeat;
+            if (last >= 0) CHECK (c + 10 >= last, "%s d%d p%d: moving right to %.2f lost notes (%d to %d)", genre (g).name, d, p, (double) x, last, c);
+            if (last < 0) first = c;
+            last = c;
+        }
+        stuck += last - first < 16;
+    }
+    CHECK (stuck < 25, "%d grooves ignore the pad", stuck);
+    // a small move on the pad must not re-roll the notes that stay
+    Slot s = slotFor (0, 2, 3); s.complexity = 0.60f; const auto a = perform (s); s.complexity = 0.66f; const auto b = perform (s);
+    int kept = 0, moved = 0;
+    for (auto& x : a.notes) for (auto& y : b.notes) if (x.voice == y.voice && std::abs (x.beat - y.beat) < 1e-6 && std::abs (x.ms - y.ms) < 30) { ++kept; moved += std::abs (x.ms - y.ms) > 0.01f || std::abs (x.vel - y.vel) > 6; }
+    CHECK (moved * 12 < kept, "moving the pad re-rolled %d of %d notes", moved, kept);
+}
+
 static void fileOutput()
 {
     const Slot s = slotFor (0, 2, 0);
-    const auto f = midiFile (perform (s), 4, 120, mapPresets()[0].map, 10, 1, 127, "Verse");
+    const auto f = midiFile (perform (s), 4, 120, viewOf (Kit()), "Verse");
     CHECK (f.size() > 200 && f[0] == 'M' && f[12] == 3 && f[13] == 0xC0, "bad header");
     if (FILE* o = std::fopen ("test.mid", "wb")) { std::fwrite (f.data(), 1, f.size(), o); std::fclose (o); }
 }
@@ -219,7 +270,7 @@ static void fileOutput()
 int main()
 {
     content(); if (failures) { std::printf ("%d failures\n", failures); return 1; }
-    shuffles(); playable(); dynamics(); playback(); fileOutput();
+    shuffles(); playable(); dynamics(); feel(); kits(); playback(); fileOutput();
     std::printf (failures ? "%d failures\n" : "all good\n", failures);
     return failures != 0;
 }

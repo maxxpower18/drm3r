@@ -26,15 +26,20 @@ int main (int argc, char** argv)
         auto f = out.getChildFile (juce::String (name) + ".png"); f.deleteFile(); juce::FileOutputStream s (f); juce::PNGImageFormat().writeImageToStream (img, s);
     };
     auto& page = *ed->getChildComponent (0);
-    auto tap = [&] (const juce::String& title) { std::function<bool (juce::Component&)> go = [&] (juce::Component& c) { if (auto* b = dynamic_cast<ui::Button*> (&c); b && b->label.startsWith (title) && b->onTap) { b->onTap(); return true; } for (auto* k : c.getChildren()) if (go (*k)) return true; return false; }; go (page); };
+    auto tap = [&] (const juce::String& title) { std::function<bool (juce::Component&)> go = [&] (juce::Component& c) { if (auto* b = dynamic_cast<ui::Button*> (&c); b && b->label.startsWith (title) && b->onTap) { b->onTap(); return true; } for (auto* k : c.getChildren()) if (k->isVisible() && go (*k)) return true; return false; }; go (page); };
 
     run (18.6); shot ("landscape", 1194, 834);
     p.edit ([] (drm::Slot& s) { s.genre = 7; s.drummer = 1; s.pattern = 15; s.ownKick = true; s.kickSteps = { 3,0,0,1,0,0,3,0,2,0,0,0,0,0,2,0 }; s.shuffle = 0; s.complexity = .7f; });
     p.player.requestSlot = 6; p.setPower (true); tap ("Shuffle"); run (1.0);
     shot ("portrait", 834, 1194); shot ("strip", 1194, 420); shot ("small", 900, 600);
-    tap ("Kit map"); run (0.1); shot ("map", 1194, 834); shot ("map_strip", 1194, 420); tap ("Kit map");
+    p.editKit ([] (drm::Kit& k) { k.extras[0] = { "Clap", true, 39, drm::guessRole ("Clap") }; k.extras[1] = { "Trash Can", true, 60, 0 }; k.extras[2] = { "Shaker", false, 70, drm::guessRole ("Shaker") }; });
+    p.saveKit ("OneShot Rock Kit"); p.saveKit ("OneShot 808"); p.saveSetup ("Grunge song in D"); p.saveSetup ("Black metal demo"); p.loadKit ("OneShot Rock Kit");
+    tap ("Kit map"); run (0.1); shot ("map", 1194, 834); shot ("map_strip", 1194, 420); shot ("map_portrait", 834, 1194);
+    if (auto* km = [&] () -> juce::Component* { for (auto* c : page.getChildren()) if (c->getTitle() == "Kit map" && c->getNumChildComponents() > 5) return c; return nullptr; }())
+        { auto src = juce::Desktop::getInstance().getMainMouseSource(); juce::ignoreUnused (src, km); }
+    tap ("Kit map"); tap ("Black"); run (0.1); shot ("presets", 1194, 834); shot ("presets_strip", 1194, 420); tap ("Done");
     tap ("C#2"); shot ("dialog", 1194, 834);
-    for (auto* c : page.getChildren()) if (c->getWidth() == page.getWidth()) c->setVisible (false);
+    for (auto* c : page.getChildren()) if (c->getBounds() == page.getLocalBounds()) c->setVisible (false);
     p.setPower (false); run (0.1); shot ("off", 1194, 834);
     ed.reset(); p.setPlayHead (nullptr);
     return 0;

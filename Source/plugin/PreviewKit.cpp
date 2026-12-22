@@ -89,7 +89,7 @@ void PreviewKit::hit (int v, int vel, int sample)
 
 void PreviewKit::render (juce::AudioBuffer<float>& b)
 {
-    static const float pan[NumVoices] = { 0, 0, 0, .05f, -.35f, -.35f, -.35f, -.35f, .4f, .4f, -.5f, .5f, .6f, -.2f, -.25f, .05f, .25f, .45f, .1f, -.3f, .3f, .35f };
+    static const float pan[NumVoices] = { 0, 0, 0, .05f, -.35f, -.35f, -.35f, -.35f, .4f, .4f, -.5f, .5f, .6f, -.2f, -.25f, .05f, .25f, .45f, .1f, -.3f, .3f, .35f, .3f, .3f, .3f, .3f };
     const int n = b.getNumSamples(), ch = b.getNumChannels();
     for (auto& r : rings)
     {

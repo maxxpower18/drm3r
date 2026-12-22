@@ -1,10 +1,11 @@
 #pragma once
 #include "../engine/Performer.h"
 #include "../engine/Player.h"
+#include "Presets.h"
 #include "PreviewKit.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
-class Drm3rProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener, private juce::AsyncUpdater
+class Drm3rProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener, private juce::AsyncUpdater, private juce::Timer
 {
 public:
     Drm3rProcessor();
@@ -29,13 +30,32 @@ public:
     bool noteNamesC3 = true;            // middle C = C3 (Logic, REM.DAW, Ableton) or C4
     void setPower (bool);
     bool power() const { return player.enabled.load(); }
-    void setMap (int voice, int note);
-    void usePreset (int index);
+    const drm::Kit& kit() const { return drums; }
+    template <typename F> void editKit (F&& change)
+    {
+        { const juce::ScopedLock l (stateLock); change (drums); }
+        player.setKit (drm::viewOf (drums));
+        ++kitVersion;
+        changed();
+    }
+    int kitVersion = 0;
     void globalsChanged() { changed(); }
+
+    // ---- presets (message thread)
+    PresetFolder kitPresets { "Kit Maps", ".drm3rkit" }, setups { "Presets", ".drm3r" };
+    juce::String kitPresetName, setupName;      // what was last loaded or saved
+    bool saveKit (const juce::String& name);
+    bool loadKit (const juce::String& name);
+    bool saveSetup (const juce::String& name);
+    bool loadSetup (const juce::String& name, bool withKit);
+    void startFresh();
+    juce::ValueTree snapshot() { return everything(); }
+    void bringBack (const juce::ValueTree& t) { setupName = t.getProperty ("setup").toString(); kitPresetName = t.getProperty ("kitName").toString(); restore (t, true); changed(); }
 
     juce::File writeMidi (int slotIndex, int bars);
     std::atomic<double> hostBpm { 120.0 };
     std::atomic<bool> hostPlaying { false };
+    int dragBars = 8;
     std::atomic<int> stateVersion { 0 };        // bumps when the host restores a session
 
     // ---- AudioProcessor
@@ -60,14 +80,21 @@ public:
 
 private:
     void renderSlot (int);
-    void changed();
+    void changed() { dirty = true; }
+    juce::ValueTree everything();
+    void restore (const juce::ValueTree&, bool withKit);
+    void timerCallback() override;
     void defaults();
     void parameterValueChanged (int, float) override;
     void parameterGestureChanged (int, bool) override {}
     void handleAsyncUpdate() override;
+    juce::ValueTree incoming;       // a session restored from another thread, waiting for the message thread
 
     std::array<drm::Slot, drm::kNumSlots> slots;
     std::array<drm::Performance, drm::kNumSlots> shown;
+    drm::Kit drums;
+    bool dirty = false;
+    double renderedBpm = 120.0;
     int selected = 0;
     juce::CriticalSection stateLock;
     juce::AudioParameterBool* onParam = nullptr;
@@ -78,7 +105,8 @@ private:
 
     double lastPpq = -1.0e9;
     const bool standalone;
-    PreviewKit kit;
+    PreviewKit sounds;
+    std::array<std::atomic<int>, 128> soundFor;     // standalone app: which built-in sound a note makes
     std::vector<drm::MidiIn> in;
     std::vector<drm::MidiOut> out;
 };

@@ -14,9 +14,11 @@ int mapVelocity (int v, int lo, int hi)
 Player::Player()
 {
     for (auto& i : incoming) i.store (nullptr);
-    const auto& gm = mapPresets()[0].map;
-    for (int v = 0; v < NumVoices; ++v) { map[(size_t) v].store (gm[(size_t) v]); hitCount[(size_t) v] = 0; hitVel[(size_t) v] = 0; }
+    for (int v = 0; v < NumVoices; ++v) { hitCount[(size_t) v] = 0; hitVel[(size_t) v] = 0; }
     lastPlayed.fill (-1000000);
+    noteStart.fill (-1000000);
+    setKit (viewOf (Kit()));
+    kit = readKit();
 }
 
 Player::~Player()
@@ -30,6 +32,22 @@ void Player::setSlot (int index, std::unique_ptr<SlotAudio> s)
 {
     delete incoming[(size_t) index].exchange (s.release());     // an unused older render is simply dropped
     collectGarbage();
+}
+
+void Player::setKit (const KitView& k)
+{
+    for (int i = 0; i < kBasics; ++i) kitNotes[(size_t) i].store (k.notes[(size_t) i]);
+    for (int i = 0; i < kExtras; ++i) { const auto& x = k.extras[(size_t) i]; kitExtras[(size_t) i].store (x.role > 0 && x.note >= 0 ? x.note * 256 + x.role : 0); }
+    kitChannel = k.channel; kitMin = k.velMin; kitMax = k.velMax;
+}
+
+KitView Player::readKit() const
+{
+    KitView k;
+    for (int i = 0; i < kBasics; ++i) k.notes[(size_t) i] = (int16_t) kitNotes[(size_t) i].load (std::memory_order_relaxed);
+    for (int i = 0; i < kExtras; ++i) if (const int x = kitExtras[(size_t) i].load (std::memory_order_relaxed); x > 0) k.extras[(size_t) i] = { (int16_t) (x / 256), (int8_t) (x % 256) };
+    k.channel = kitChannel.load (std::memory_order_relaxed); k.velMin = kitMin.load (std::memory_order_relaxed); k.velMax = kitMax.load (std::memory_order_relaxed);
+    return k;
 }
 
 void Player::collectGarbage()
@@ -56,13 +74,21 @@ void Player::noteOn (int note, int vel, int channel, int sample, std::vector<Mid
     *freeSlot = { note, channel, sample + (int) (0.07 * sampleRate) };
 }
 
-void Player::play (int voice, int vel, int sample, std::vector<MidiOut>& out)
+void Player::play (int voice, int alt, int vel, int sample, std::vector<MidiOut>& out, bool grace)
 {
-    const int v = mapVelocity (vel, velMin.load (std::memory_order_relaxed), velMax.load (std::memory_order_relaxed));
-    noteOn (map[(size_t) voice].load (std::memory_order_relaxed), v, outChannel.load (std::memory_order_relaxed), sample, out);
-    lastPlayed[(size_t) voice] = clock + sample;
-    hitVel[(size_t) voice].store (vel, std::memory_order_relaxed);
-    hitCount[(size_t) voice].fetch_add (1, std::memory_order_relaxed);
+    const int64_t now = clock + sample;
+    const int heard = route (kit, voice, alt, vel, [&] (int note, int v, int)
+    {
+        if (note < 0 || note > 127) return;
+        // two written parts can share one drum: strike it once
+        if (! grace && now - noteStart[(size_t) note] < (int64_t) (0.004 * sampleRate)) return;
+        noteOn (note, mapVelocity (v, kit.velMin, kit.velMax), kit.channel, sample, out);
+        noteStart[(size_t) note] = now;
+    });
+    lastPlayed[(size_t) voice] = now;
+    if (heard < 0) return;
+    hitVel[(size_t) heard].store (vel, std::memory_order_relaxed);
+    hitCount[(size_t) heard].fetch_add (1, std::memory_order_relaxed);
 }
 
 void Player::allOff (std::vector<MidiOut>& out, int sample)
@@ -116,7 +142,7 @@ void Player::render (double t0, double t1, double blockStart, double beatsPerSam
                 const int sample = std::max (0, std::min (numSamples - 1, (int) ((when - blockStart) / beatsPerSample)));
                 // the outgoing slot may already have leaned into this downbeat
                 if (when - notBefore < 0.05 && clock + sample - lastPlayed[it->voice] < (int64_t) (0.02 * sampleRate) && it->ms > -20.0f) continue;
-                play (it->voice, it->vel, sample, out);
+                play (it->voice, it->alt, it->vel, sample, out, it->ms < -15.0f);
             }
         }
     };
@@ -128,8 +154,8 @@ void Player::render (double t0, double t1, double blockStart, double beatsPerSam
     if (crashAt >= t0 - eps && crashAt < t1 - eps)
     {
         const int sample = std::max (0, std::min (numSamples - 1, (int) ((crashAt - blockStart) / beatsPerSample)));
-        play (Crash1, 112, sample, out);
-        if (clock + sample - lastPlayed[Kick] > (int64_t) (0.03 * sampleRate)) play (Kick, 108, sample, out);
+        play (Crash1, kSilent, 112, sample, out);
+        if (clock + sample - lastPlayed[Kick] > (int64_t) (0.03 * sampleRate)) play (Kick, kSilent, 108, sample, out);
         crashAt = -1.0e9;
     }
 }
@@ -159,10 +185,9 @@ void Player::process (const Host& host, int numSamples, const std::vector<MidiIn
     const bool keys = mode.load (std::memory_order_relaxed) == (int) PlayMode::Keys;
 
     // auditions work whether or not the drummer is on
-    const int av = auditionVoice.exchange (-1);
-    if (av >= 0 && av < NumVoices) play (av, 104, 0, out);
+    kit = readKit();
     const int an = auditionNote.exchange (-1);
-    if (an >= 0) noteOn (an, 104, outChannel.load (std::memory_order_relaxed), 0, out);
+    if (an >= 0) noteOn (an, mapVelocity (104, kit.velMin, kit.velMax), kit.channel, 0, out);
 
     if (! on)
     {
@@ -293,7 +318,7 @@ void Player::process (const Host& host, int numSamples, const std::vector<MidiIn
 }
 
 // ---------------------------------------------------------------- MIDI file
-std::vector<uint8_t> midiFile (const Performance& p, int bars, double bpm, const NoteMap& map, int channel, int lo, int hi, const std::string& name)
+std::vector<uint8_t> midiFile (const Performance& p, int bars, double bpm, const KitView& kit, const std::string& name)
 {
     constexpr int ppq = 960;
     struct Ev { int tick; bool on; int note, vel; };
@@ -302,10 +327,12 @@ std::vector<uint8_t> midiFile (const Performance& p, int bars, double bpm, const
     for (const auto& n : p.notes)
     {
         if (n.beat >= end - 1.0e-6) break;
-        const int note = map[n.voice];
-        if (note < 0 || note > 127) continue;
         const double when = std::max (0.0, n.beat + n.ms * bpm / 60000.0);
-        notes.push_back ({ std::min ((int) std::lround (when * ppq), (int) (end * ppq) - 1), true, note, mapVelocity (n.vel, lo, hi) });
+        route (kit, n.voice, n.alt, n.vel, [&] (int note, int vel, int)
+        {
+            if (note >= 0 && note <= 127)
+                notes.push_back ({ std::min ((int) std::lround (when * ppq), (int) (end * ppq) - 1), true, note, mapVelocity (vel, kit.velMin, kit.velMax) });
+        });
     }
     std::stable_sort (notes.begin(), notes.end(), [] (const Ev& a, const Ev& b) { return a.tick < b.tick; });
 
@@ -317,7 +344,7 @@ std::vector<uint8_t> midiFile (const Performance& p, int bars, double bpm, const
         for (size_t j = i + 1; j < notes.size() && notes[j].tick < off; ++j)
             if (notes[j].note == notes[i].note)
             {
-                if (notes[j].tick == notes[i].tick) { duplicate = true; notes[j].vel = std::max (notes[j].vel, notes[i].vel); }
+                if (notes[j].tick - notes[i].tick < 8) { duplicate = true; notes[j].vel = std::max (notes[j].vel, notes[i].vel); }
                 off = notes[j].tick; break;
             }
         if (duplicate) continue;
@@ -340,7 +367,7 @@ std::vector<uint8_t> midiFile (const Performance& p, int bars, double bpm, const
     for (const auto& e : ev)
     {
         var ((uint32_t) (e.tick - last)); last = e.tick;
-        put ({ (e.on ? 0x90 : 0x80) | (channel - 1), e.note, e.on ? e.vel : 0 });
+        put ({ (e.on ? 0x90 : 0x80) | (kit.channel - 1), e.note, e.on ? e.vel : 0 });
     }
     var ((uint32_t) (std::max (last, (int) (end * ppq)) - last));      // the clip is exactly N bars long
     put ({ 0xFF, 0x2F, 0 });

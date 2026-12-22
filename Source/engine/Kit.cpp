@@ -14,15 +14,9 @@ const GenreDef& genre (int i)
 
 const char* voiceName (int v)
 {
-    static const char* const n[NumVoices] = { "Kick", "Snare", "Rimshot", "Side Stick", "Closed Hat", "Half-Open Hat", "Open Hat", "Pedal Hat",
-        "Ride", "Ride Bell", "Crash 1", "Crash 2", "China", "Splash", "High Tom", "Mid Tom", "Low Tom", "Floor Tom",
-        "Clap", "Tambourine", "Cowbell", "Shaker" };
-    return v >= 0 && v < NumVoices ? n[v] : "";
-}
-const char* voiceShort (int v)
-{
-    static const char* const n[NumVoices] = { "KICK", "SNARE", "RIM", "STICK", "CL HAT", "HALF HAT", "OP HAT", "PEDAL", "RIDE", "BELL",
-        "CRASH 1", "CRASH 2", "CHINA", "SPLASH", "HI TOM", "MID TOM", "LOW TOM", "FLOOR", "CLAP", "TAMB", "COWBELL", "SHAKER" };
+    static const char* const n[NumVoices] = { "Kick", "Snare", "Rimshot", "Side Stick", "Closed Hat", "Half-Open Hat", "Open Hat", "Foot Hat",
+        "Ride", "Ride Bell", "Crash", "Second Crash", "China", "Splash", "High Tom", "Mid Tom", "Low Tom", "Floor Tom",
+        "Clap", "Tambourine", "Cowbell", "Shaker", "Every beat", "8th notes", "Off-beats", "16th notes" };
     return v >= 0 && v < NumVoices ? n[v] : "";
 }
 const char* pieceName (int p)
@@ -40,15 +34,78 @@ int pieceOf (int v)
     return PiecePerc;
 }
 
-const std::vector<MapPreset>& mapPresets()
+int basicVoice (int b)
 {
-    //                         K   S   Rim Stk CH  HH  OH  PH  Rd  Bl  C1  C2  Chi Spl T1  T2  T3  T4  Clp Tam Cow Shk
-    static const std::vector<MapPreset> p = {
-        { "General MIDI",   {{ 36, 38, 38, 37, 42, 46, 46, 44, 51, 53, 49, 57, 52, 55, 50, 47, 45, 41, 39, 54, 56, 70 }} },
-        { "V-Drums",        {{ 36, 38, 40, 37, 42, 26, 46, 44, 51, 53, 49, 57, 52, 55, 48, 45, 43, 41, 39, 54, 56, 70 }} },
-        { "Basic 8", {{ 36, 38, 38, 37, 42, 46, 46, 42, 51, 51, 49, 49, 49, 49, 48, 48, 45, 45, 39, 42, 37, 42 }} },
-        { "16 Pads", {{ 36, 37, 37, 38, 40, 41, 41, 40, 42, 43, 44, 45, 45, 44, 46, 47, 48, 49, 39, 50, 51, 50 }} },
-    };
-    return p;
+    static const int v[kBasics] = { Kick, Snare, HatClosed, HatOpen, Ride, Crash1, TomHi, TomMid, TomFloor };
+    return v[b];
+}
+const char* basicName (int b) { return voiceName (basicVoice (b)); }
+
+const std::vector<Role>& roles()
+{
+    static const std::vector<Role> r = {
+        { "Nothing yet", -1, false, "" },
+        { "Side stick parts", SideStick, false, "side stick,sidestick,cross,x-stick,xstick,stick" },
+        { "Rimshots", Rim, false, "rim" },
+        { "Half-open hats", HatHalf, false, "half,loose" },
+        { "Foot hats", HatPedal, false, "foot,pedal" },
+        { "Ride bell parts", RideBell, false, "bell" },
+        { "Second crash", Crash2, false, "crash" },
+        { "China parts", China, false, "china" },
+        { "Splashes", Splash, false, "splash" },
+        { "Low tom parts", TomLow, false, "tom" },
+        { "Clap parts", Clap, false, "clap,snap" },
+        { "Tambourine parts", Tamb, false, "" },
+        { "Cowbell parts", Cowbell, false, "cowbell,cow,block,metal,clank" },
+        { "Shaker parts", Shaker, false, "" },
+        { "Along with the kick", Kick, true, "kick,sub,808,boom,layer" },
+        { "Along with the snare", Snare, true, "snare,noise" },
+        { "Along with the crash", Crash1, true, "impact,gong" },
+        { "Every beat", PulseBeat, false, "click,tick" },
+        { "8th notes", Pulse8, false, "tamb" },
+        { "Off-beats", PulseOff, false, "" },
+        { "16th notes", Pulse16, false, "shak,maraca,cabasa,egg" } };
+    return r;
+}
+// plain copies for route(), which runs on the audio thread
+const int roleVoice[]  = { -1, SideStick, Rim, HatHalf, HatPedal, RideBell, Crash2, China, Splash, TomLow, Clap, Tamb, Cowbell, Shaker, Kick, Snare, Crash1, PulseBeat, Pulse8, PulseOff, Pulse16 };
+const bool roleLayer[] = { false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, false, false, false, false };
+
+int guessRole (const std::string& name)
+{
+    std::string n; for (char c : name) n += (char) (c >= 'A' && c <= 'Z' ? c + 32 : c);
+    for (int i = 1; i < (int) roles().size(); ++i)
+    {
+        const std::string h = roles()[(size_t) i].hint;
+        for (size_t a = 0; a < h.size();)
+        {
+            size_t b = h.find (',', a); if (b == std::string::npos) b = h.size();
+            const std::string word = h.substr (a, b - a);
+            // "cowbell" must not be taken for a ride bell
+            if (! word.empty() && n.find (word) != std::string::npos && ! (word == "bell" && n.find ("cow") != std::string::npos)) return i;
+            a = b + 1;
+        }
+    }
+    return 0;
+}
+
+KitView viewOf (const Kit& k)
+{
+    KitView v;
+    for (int i = 0; i < kBasics; ++i) v.notes[(size_t) i] = (int16_t) k.notes[(size_t) i];
+    for (int i = 0; i < kExtras; ++i)
+        if (const auto& x = k.extras[(size_t) i]; x.on) v.extras[(size_t) i] = { (int16_t) x.note, (int8_t) x.role };
+    v.channel = k.channel; v.velMin = k.velMin; v.velMax = k.velMax;
+    return v;
+}
+
+float foldLevel (int v)
+{
+    switch (v)
+    {
+        case SideStick: return 0.62f;  case HatHalf: return 0.93f;  case HatPedal: return 0.62f;  case Splash: return 0.72f;
+        case China: return 0.96f;      case Clap: return 0.90f;     case Tamb: case Cowbell: case Shaker: return 0.80f;
+        default: return 1.0f;
+    }
 }
 } // namespace drm

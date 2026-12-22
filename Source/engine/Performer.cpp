@@ -380,6 +380,7 @@ struct Hit
     float fillPos = 0;
     bool accent = false;
     bool userWritten = false;
+    uint8_t alt = kSilent;
 };
 
 bool voiceFor (char lane, char ch, int& voice, float& lv, bool& tap)
@@ -509,35 +510,48 @@ const FillDef* chooseFill (const Slot& s, const DrummerDef& D, int perBar, int b
 
 struct FillPlan { const FillDef* def = nullptr; int beats = 0; };
 
+float gaussOf (uint32_t h) { Rng r (h); return r.gauss(); }
+
 class Playing
 {
 public:
-    Playing (const Slot& slot) : s (slot), D (genre (slot.genre).drummers[(size_t) slot.drummer]),
-        L (groove (slot)), seed (seedFor (slot)), human (seed), machine (D.machine)
+    Playing (const Slot& slot, double tempo) : s (slot), D (genre (slot.genre).drummers[(size_t) slot.drummer]),
+        L (groove (slot)), seed (seedFor (slot)), who (mix (0xBEA7u, (uint32_t) slot.genre * 31u + (uint32_t) slot.drummer)),
+        machine (D.machine), bpm (tempo > 20 ? tempo : 120.0)
     {
         n = L.perBar;
+        noHand = blank (L.c) && blank (L.t);
+        noSnare = blank (L.s);
+        tempoScale = std::max (0.70f, std::min (1.30f, (float) std::sqrt (120.0 / bpm)));
     }
 
     void bar (int b, FillPlan fill, bool crashHere, std::vector<Hit>& out)
     {
         std::string k = lane (L.k, b, false), sn = lane (L.s, b, false), c = lane (L.c, b, true),
                     t = lane (L.t, b, false), p = lane (L.p, b, false);
+        const bool dense = count (k) >= n / 2;
 
         hands (c, t);
-        complexity (b, k, sn, c, t, fill.def != nullptr);
+        if (s.complexity < 0.47f) simpler ((0.47f - s.complexity) / 0.47f, k, sn, c, t, p, dense);
+        else if (s.complexity > 0.53f) busier (b, (s.complexity - 0.53f) / 0.47f, k, sn, c, t, dense);
+        phrase (b, k, sn, c, dense, fill.def != nullptr);
         ghostNotes (b, sn, c);
         hatOpenness (c);
+        loudness (c);
 
-        if (crashHere)
+        if (crashHere && s.intensity > 0.10f)
         {
-            if (! has ("Cc", c[0]) || c[0] == 'c') c[0] = 'C';
+            c[0] = 'C';
             if (k[0] == '.' && ! s.ownKick) k[0] = 'x';
+            // the crashing hand needs a moment to get back to the hats
+            if (! machine && n == 16 && has ("hHi", c[1])) c[1] = '.';
         }
 
-        // two hands on the hats: the right hand leaves them to play the backbeat
+        // Fast 16ths take both hands, so the right one leaves the hats to play the backbeat.
+        // Slow ones are played with one hand and carry on through it.
         int hatCount = 0;
         for (char ch : c) hatCount += hatType (ch) ? 1 : 0;
-        const bool twoHanded = n == 16 && hatCount >= 13;
+        const bool twoHanded = n == 16 && hatCount >= 13 && bpm >= 98.0;
 
         const double fillFrom = fill.def != nullptr ? 4.0 - fill.beats : 99.0;
         const double step = 4.0 / n;
@@ -576,6 +590,7 @@ public:
             if (s.ownSnare && s.snareSteps[at] > 0 && i * 0.25 < fillFrom - 1.0e-6)
             { emit (out, 's', ss[s.snareSteps[at] & 3], i * 0.25); out.back().userWritten = true; }
         }
+        steadyParts (out);
         out.erase (std::remove_if (out.begin(), out.end(), [this] (const Hit& h) { return (s.mutes >> pieceOf (h.voice)) & 1; }), out.end());
         std::stable_sort (out.begin(), out.end(), [] (const Hit& a, const Hit& x) { return a.beat < x.beat; });
     }
@@ -585,13 +600,24 @@ public:
     {
         const float hum = s.humanize * 2.0f * (machine ? 0.45f : 1.0f);
         const float dyn = lerp (0.40f, 1.60f, s.dynamics);
-        const float push = (s.feel - 0.5f) * -44.0f;   // right = ahead of the beat
-        static const float phrase[4] = { 1.0f, 0.985f, 0.99f, 1.02f };
+        const float push = (s.feel - 0.5f) * -44.0f;    // right = ahead of the beat
+        // eight bars are one thought: land, settle, lift towards the turn
+        static const float arc[8] = { 1.015f, 0.985f, 0.990f, 1.005f, 1.000f, 0.985f, 1.000f, 1.030f };
+        const float settle = std::min (1.0f, hum);
+        // some drummers lay the hat back when the snare speaks, others hit both hard
+        const float hatWithSnare = lerp (0.86f, 1.06f, dice (who, 71));
 
         double lastKick = -9, lastSnare = -9, lastHand = -9;
-        for (const auto& h : hits)
+        for (size_t at = 0; at < hits.size(); ++at)
         {
+            const auto& h = hits[at];
             const int piece = pieceOf (h.voice);
+            const bool pulse = h.voice >= PulseBeat;
+            const int limb = piece == PieceKick ? 0 : (piece == PieceSnare || piece == PieceToms ? 1 : 2);
+            const double now = b * 4.0 + h.beat;
+            const int step = (int) std::lround (h.beat * 24.0);
+            const double pos = h.beat - std::floor (h.beat + 1.0e-6);
+            const bool onBeat = pos < 0.05, on8 = std::abs (pos - 0.5) < 0.05;
             float v = h.level;
 
             // ---- loudness
@@ -599,62 +625,83 @@ public:
             {
                 if (h.voice != HatPedal && ! h.accent) v *= leanOf (D.accent, h.beat);
                 v *= D.hat;
-                if (h.beat - lastHand < 0.27 && h.beat - lastHand > 0.01) v *= 0.95f;
+                const double gap = h.beat - lastHand;
+                if (gap < 0.27 && gap > 0.01) v *= 0.95f;
+                for (size_t j = at < 4 ? 0 : at - 4; j < std::min (hits.size(), at + 5); ++j)
+                    if (hits[j].voice == Snare && ! hits[j].tap && std::abs (hits[j].beat - h.beat) < 0.01) { v *= lerp (1.0f, hatWithSnare, settle); break; }
                 lastHand = h.beat;
             }
             else if (piece == PieceKick)
             {
                 v *= D.kick * (h.beat < 0.01 ? 1.03f : 1.0f);
-                const double pos = h.beat - std::floor (h.beat + 1.0e-6);
-                if (! h.accent && std::abs (pos - 0.5) > 0.05 && pos > 0.05) v *= 0.94f;
-                const double gap = h.beat - lastKick;
+                if (! h.accent && ! onBeat && ! on8) v *= 0.94f;
+                const double gap = h.beat - lastKick, seconds = gap * 60.0 / bpm;
                 if (gap > 0.01 && gap < 0.27) v *= h.accent ? 1.0f : 0.95f;     // second stroke of a double
+                if (gap > 0.01 && seconds < 0.105) v *= 0.93f;                  // feet run out of swing at speed
                 lastKick = h.beat;
             }
-            else if (piece == PieceSnare)
+            else if (piece == PieceSnare && ! pulse)
             {
                 if (h.tap) v *= D.ghost * lerp (0.65f, 1.35f, s.ghosts);
                 else v *= D.backbeat * (h.beat > 2.5 ? 1.015f : 1.0f);          // "4" sits a touch above "2"
                 if (h.tap && h.beat - lastSnare < 0.27) v *= 0.88f;             // bounce after the backbeat
+                const double seconds = (h.beat - lastSnare) * 60.0 / bpm;
+                if (! h.tap && ! h.fill && seconds > 0.001 && seconds < 0.13) v *= 0.93f;
                 lastSnare = h.beat;
             }
             if (h.fill)
+            {
                 v *= lerp (0.80f, 1.02f, s.fillIntensity) + (0.05f + 0.13f * s.fillIntensity) * (h.fillPos - 0.35f);
+                if (! h.accent && ! h.tap && limb == 1)                         // sticking: strong hand on the beat, weak hand between
+                    v *= onBeat ? 1.05f : (on8 ? 0.99f : 0.91f);
+            }
 
-            v *= phrase[b % 4];
+            v *= 1.0f + (arc[b % 8] - 1.0f) * (machine ? 0.4f : 1.3f);
             if (leadsIntoFill && h.beat > 1.9) v *= 1.0f + 0.03f * (float) (h.beat - 1.9);
 
-            // slow drift (arms are never perfectly even) plus stroke-to-stroke variation
-            const int limb = piece == PieceKick ? 0 : (piece == PieceSnare || piece == PieceToms ? 1 : 2);
-            driftV[limb] = 0.86f * driftV[limb] + 0.14f * human.gauss();
-            driftT[limb] = 0.90f * driftT[limb] + 0.10f * human.gauss();
-            const float spread = h.tap ? 0.11f : (h.accent ? 0.024f : 0.046f);
-            const float gv = human.gauss(), gt = human.gauss();
-            v *= 1.0f + hum * D.velVar * (spread * gv + 0.075f * driftV[limb]);
+            // This drummer's signature: the same small lean on the same step, bar after bar ...
+            v *= 1.0f + settle * 0.035f * D.velVar * gaussOf (mix (mix (who, 81u + (uint32_t) limb), (uint32_t) step));
+            // ... energy that swells and relaxes over bars, and no two strokes quite alike.
+            const uint32_t stroke = mix (mix (mix (seed, 0x57u + (uint32_t) h.voice), (uint32_t) (b * 96 + step)), h.ownMs ? 7u + (uint32_t) -h.ms : 0u);
+            const float gv = gaussOf (stroke), gt = gaussOf (mix (stroke, 991u));
+            const float spread = h.tap ? 0.11f : (h.accent ? 0.022f : 0.042f);
+            v *= 1.0f + hum * D.velVar * (spread * gv + 0.026f * flow (11, now) + 0.020f * flow (12u + (uint32_t) limb, now));
 
             // Dynamics knob: distance between the quiet and the loud notes
             const float pivot = 0.66f;
             v = pivot + (v - pivot) * dyn;
             v = std::max (v, h.tap ? 0.10f : 0.20f);
-            v *= 0.62f + 0.61f * s.intensity;
-            if (v > 0.86f) v = 0.86f + 0.14f * std::tanh ((v - 0.86f) / 0.14f);
+
+            // Pad height. Playing softly takes far more off the accents than off the taps;
+            // playing hard lifts everything, but ghost notes never catch up with the backbeat.
+            const float weight = clamp01 ((v - 0.28f) / 0.60f), y = s.intensity;
+            v *= y <= 0.62f ? lerp (lerp (0.74f, 0.44f, weight), 1.0f, std::pow (y / 0.62f, 0.92f))
+                            : lerp (1.0f, h.tap ? 1.08f : lerp (1.24f, 1.15f, weight), (y - 0.62f) / 0.38f);
+            if (v > 0.84f) v = 0.84f + 0.155f * std::tanh ((v - 0.84f) / 0.21f);
             int vel = 1 + (int) std::lround (clamp01 (v) * 126.0f);
             if (hum > 0.05f && vel == lastVel[h.voice] && vel > 4 && ! machine)
                 vel += gv > 0 && vel < 126 ? 1 + (int) (gv > 1) : -1 - (int) (gv < -1);
             lastVel[h.voice] = vel;
 
             // ---- time
-            float ms = h.ms;
-            const float loose = D.jitter * hum;
+            float ms = h.ms * (h.ownMs ? tempoScale * (0.85f + 0.3f * unit (stroke)) : 1.0f);
+            const float loose = D.jitter * hum * tempoScale;
             const float limbShare = limb == 0 ? 0.45f : (limb == 1 ? 1.0f : 0.7f);
             const float seat = limb == 0 ? D.kickMs : (piece == PieceSnare ? D.snareMs : D.hatMs);
-            ms += seat * std::min (1.0f, 0.4f + hum * 0.6f) + push * limbShare;
-            ms += loose * (0.75f * gt * (h.accent ? 0.7f : 1.0f) + 1.6f * driftT[limb]);
-            if (h.fill) ms += D.rush * h.fillPos * std::min (1.0f, hum);
+            ms += (seat * std::min (1.0f, 0.4f + hum * 0.6f) + push * limbShare) * tempoScale;
+            // One body, one clock: the whole kit leans together and wanders slowly back.
+            // Each limb only strays a little from the others.
+            ms += loose * (1.00f * flow (1, now) + 0.26f * flow (2u + (uint32_t) limb, now)
+                           + 0.30f * gaussOf (mix (mix (who, 91u + (uint32_t) limb), (uint32_t) step))
+                           + 0.30f * gt * (h.accent ? 0.7f : 1.0f));
+            if (h.tap && ! h.ownMs) ms += 1.8f * settle * tempoScale;           // ghosts drag a hair
+            if (h.fill) ms += D.rush * h.fillPos * settle * tempoScale;
             ms = std::max (-70.0f, std::min (45.0f, ms));
 
-            const double swing = n == 16 || h.userWritten ? swung (h.beat, clamp01 (s.swing + D.swing * (1.0f - s.swing)), s.swing8) : h.beat;
-            notes.push_back ({ b * 4.0 + swing, ms, (uint8_t) h.voice, (uint8_t) std::max (1, std::min (127, vel)) });
+            // a drummer's natural swing straightens out as the tempo climbs; the knob always means what it says
+            const float own = D.swing * std::max (0.4f, std::min (1.0f, (float) (1.0 - (bpm - 118.0) / 160.0)));
+            const double swing = n == 16 || h.userWritten ? swung (h.beat, clamp01 (s.swing + own * (1.0f - s.swing)), s.swing8) : h.beat;
+            notes.push_back ({ b * 4.0 + swing, ms, (uint8_t) h.voice, (uint8_t) std::max (1, std::min (127, vel)), h.alt });
         }
     }
 
@@ -663,6 +710,31 @@ public:
     uint32_t theSeed() const { return seed; }
 
 private:
+    // Slow wandering with equal energy at every time scale from one beat to eight bars, the way
+    // real players drift. It closes on itself after 16 bars, so loops have no seam.
+    float flow (uint32_t id, double beat) const
+    {
+        float sum = 0, power = 0;
+        for (int period = 1; period <= 32; period *= 2)
+        {
+            const int cells = 64 / period;
+            const double at = beat / period; const int i = (int) std::floor (at);
+            float x = (float) (at - i); x = x * x * (3.0f - 2.0f * x);
+            auto g = [&] (int c) { return gaussOf (mix (mix (mix (seed, id * 131u), (uint32_t) period), (uint32_t) (((c % cells) + cells) % cells))); };
+            const float w = period == 1 ? 0.6f : 1.0f;
+            sum += w * lerp (g (i), g (i + 1), x); power += w * w * 0.74f;
+        }
+        return sum / std::sqrt (power);
+    }
+
+    enum Place { Beat, Off8, OffA, OffE };
+    Place place (int i) const
+    {
+        if (n == 16) { static const Place p[] = { Beat, OffE, Off8, OffA }; return p[i % 4]; }
+        if (n == 12) { static const Place p[] = { Beat, OffE, Off8 }; return p[i % 3]; }
+        static const Place p[] = { Beat, OffE, OffA, OffE, Off8, OffA }; return p[i % 6];
+    }
+
     std::string lane (const std::string& src, int b, bool isHand) const
     {
         const int total = n * L.bars;
@@ -705,74 +777,168 @@ private:
         }
     }
 
-    void complexity (int b, std::string& k, std::string& sn, std::string& c, std::string& t, bool fillBar) const
+    // ---- pad, left half: take notes away one at a time, least important first
+    void simpler (float a, std::string& k, std::string& sn, std::string& c, std::string& t, std::string& p, bool dense) const
     {
         const int q = n / 4;
-        const float x = s.complexity;
-        const bool dense = count (k) >= n / 2;
-        if (x < 0.5f)
+        const int snares = count (sn);
+        // the backbeat stays, wherever this groove keeps it
+        std::vector<bool> keep ((size_t) n, false);
         {
-            const float a = (0.5f - x) * 2.0f;
-            for (int i = 1; i < n; ++i)
+            bool found = false;
+            for (int i : { q, 2 * q, 3 * q }) if (backbeat (sn[(size_t) i])) keep[(size_t) i] = found = true;
+            if (! found)
+                for (int from : { q, 3 * q })
+                    for (int i = from; i < n; ++i) if (backbeat (sn[(size_t) i])) { keep[(size_t) i] = true; break; }
+        }
+        for (int i = 1; i < n; ++i)
+        {
+            const auto at = (size_t) i;
+            const Place w = place (i);
+            auto gone = [&] (int which, float from, float range) { return a > from + range * dice (seed, which, i); };
+
+            if (k[at] != '.')
             {
-                const auto at = (size_t) i;
-                const bool onBeat = i % q == 0, off8 = n == 16 && i % 2 == 0;
-                if (k[at] != '.')
+                bool drop;
+                if (dense) drop = w == Beat ? i != 2 * q && gone (11, 0.80f, 0.25f) : (w == Off8 ? gone (11, 0.50f, 0.35f) : gone (11, 0.05f, 0.45f));
+                else if (k[at] == 'o') drop = gone (11, 0.04f, 0.20f);
+                else drop = w == Beat ? i != 2 * q && gone (11, 0.62f, 0.36f) : (w == Off8 ? gone (11, 0.32f, 0.45f) : gone (11, 0.10f, 0.36f));
+                if (drop) k[at] = '.';
+            }
+            if (sn[at] == 'g' || sn[at] == 'b') { if (gone (12, 0.03f, 0.32f)) sn[at] = '.'; }
+            else if (sn[at] == 'm') { if (gone (12, 0.22f, 0.50f)) sn[at] = '.'; }
+            else if (sn[at] != '.' && ! keep[at]) { if (gone (12, w == Beat ? 0.55f : (snares >= 6 ? 0.12f : 0.25f), 0.50f)) sn[at] = '.'; }
+
+            if (c[at] != '.' && w != Beat)
+            {
+                if (w == Off8 ? gone (13, 0.64f, 0.30f) : (w == OffA ? gone (13, 0.22f, 0.26f) : gone (13, 0.06f, 0.24f))) c[at] = '.';
+                else if (has ("oO", c[at]) && a > 0.52f && n == 16) c[at] = 'h';
+            }
+            for (auto* l : { &t, &p })
+                if ((*l)[at] != '.' && w != Beat
+                    && (has ("auvw", (*l)[at]) ? gone (14, 0.10f, 0.35f) : (w == Off8 ? gone (14, 0.45f, 0.40f) : gone (14, 0.14f, 0.40f))))
+                    (*l)[at] = '.';
+        }
+    }
+
+    float spotWeight (const char* spots, int i) const
+    {
+        if (n == 16) return (float) (spots[i] - '0') / 9.0f;
+        return place (i) == Off8 ? 0.65f : (place (i) == Beat ? 0.15f : 0.30f);
+    }
+    bool freeForKick (const std::string& k, const std::string& sn, int i) const
+    {
+        if (k[(size_t) i] != '.' || has ("XRKf", sn[(size_t) i])) return false;
+        const bool before = i > 0 && k[(size_t) (i - 1)] != '.', after = i + 1 < n && k[(size_t) (i + 1)] != '.';
+        return ! (before && after);
+    }
+
+    // Adds the `want` best notes for this drummer, so every bit of movement on the pad adds something.
+    template <typename Weight, typename Free, typename Put> void addBest (int want, uint32_t tag, Weight&& weight, Free&& isFree, Put&& put) const
+    {
+        std::vector<std::pair<float, int>> spots;
+        for (int i = 1; i < n; ++i)
+            if (const float w = weight (i); w > 0.0f) spots.push_back ({ -w * (0.55f + 0.45f * dice (seed, tag, i)), i });
+        std::sort (spots.begin(), spots.end());
+        for (const auto& x : spots)
+        {
+            if (want <= 0) break;
+            if (isFree (x.second)) { put (x.second); --want; }
+        }
+    }
+
+    // ---- pad, right half: let the drummer off the leash
+    void busier (int b, float a, std::string& k, std::string& sn, std::string& c, std::string& t, bool dense) const
+    {
+        const int q = n / 4;
+        const bool answer = b % 2 == 1;             // the second bar of a pair replies to the first
+        auto whole = [&] (float x) { return (int) std::floor (x + 0.35f); };
+
+        if (! dense)
+            addBest (whole (a * (1.4f + 3.4f * D.busy)) + (answer && a > 0.35f ? 1 : 0), answer ? 22u : 21u,
+                     [&] (int i) { return spotWeight (D.kickSpots, i); }, [&] (int i) { return freeForKick (k, sn, i); },
+                     [&] (int i) { k[(size_t) i] = spotWeight (D.kickSpots, i) > 0.55f ? 'x' : 'o'; });
+        else if (count (k) < n)                     // double bass: fill in the gaps until it rolls
+        {
+            addBest (whole (a * (float) (n - count (k))), 23, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.8f; },
+                     [&] (int i) { return k[(size_t) i] == '.'; }, [&] (int i) { k[(size_t) i] = 'x'; });
+        }
+
+        if (! blank (sn) && ! dense && (! machine || D.ghosty > 0.1f))
+            addBest (whole (a * (1.0f + 4.0f * D.ghosty)), 24,
+                     [&] (int i) { const float w = spotWeight (D.ghostSpots, i); return w > 0 ? w : (place (i) >= OffA ? 0.08f : 0.0f); },
+                     [&] (int i) { return sn[(size_t) i] == '.' && t[(size_t) i] == '.' && ! has ("CEn", c[(size_t) i]); }, [&] (int i) { sn[(size_t) i] = 'g'; });
+        if (dense)                                  // blasts and rolls: extra snares push into the next bar
+        {
+            const int extra = whole (a * 3.0f);
+            if (b % 2 == 1 || a > 0.7f)
+                for (int i = n - 1, left = extra; i >= n - q && left > 0; --i)
+                    if (sn[(size_t) i] == '.') { sn[(size_t) i] = 'x'; --left; }
+        }
+
+        // hands
+        const char lead = leadOf (c);
+        if (! blank (c))
+        {
+            const bool hats = has ("hl", lead), ride = lead == 'r';
+            const char on = hats ? 'h' : 'r', tap = hats ? 'i' : 'r';
+            int beats = 0, offs = 0;
+            for (int i = 0; i < n; ++i) if (c[(size_t) i] != '.') { if (place (i) == Beat) ++beats; else if (place (i) == Off8) ++offs; }
+            const float room = D.accent == AccLilt ? 8.0f : (hats ? 4.5f : 2.5f);
+            if (beats < 4)                          // washes on 1 and 3 become steady quarters
+                addBest (whole (a * 2.4f), 25, [&] (int i) { return place (i) == Beat ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
+                         [&] (int i) { c[(size_t) i] = has ("cno", lead) ? 'r' : on; });
+            if (offs < 4)                           // then 8ths
+                addBest (whole (a * (float) (4 - offs) * 1.1f), 26, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
+                         [&] (int i) { c[(size_t) i] = on; });
+            if (hats || ride)                       // then taps in between
+                addBest (whole ((a - (offs < 4 ? 0.5f : 0.12f)) * room), 27, [&] (int i) { return place (i) == OffA ? 1.0f : (place (i) == OffE ? 0.75f : 0.0f); },
+                         [&] (int i) { return c[(size_t) i] == '.' && ! has ("oO", c[(size_t) (i - 1)]); }, [&] (int i) { c[(size_t) i] = tap; });
+            if (hats && n == 16)
+                for (int i = 2; i < 16; i += 4)
+                    if (has ("hH", c[(size_t) i]) && dice (seed, 28, i, b % 4) < a * D.openy * 0.38f) c[(size_t) i] = 'O';
+            if (ride)
+                for (int i = 0; i < n; i += q) if (has ("rR", c[(size_t) i]) && dice (seed, 29, i) < a * 0.8f) c[(size_t) i] = 'b';
+        }
+        if (! blank (t))
+            addBest (whole (a * 3.5f), 30, [&] (int i) { return place (i) >= OffA ? 0.8f : (place (i) == Off8 ? 1.0f : 0.0f); },
+                     [&] (int i) { return t[(size_t) i] == '.' && sn[(size_t) i] == '.'; }, [&] (int i) { t[(size_t) i] = dice (seed, 32, i) < 0.6f ? 'w' : 'v'; });
+    }
+
+    // ---- nobody plays the same bar sixteen times: state it, nudge it, state it, turn it around
+    void phrase (int b, std::string& k, std::string& sn, std::string& c, bool dense, bool fillBar) const
+    {
+        const float amount = std::min (1.0f, s.humanize * 2.0f) * (machine ? 0.45f : 1.0f) * lerp (0.50f, 1.0f, s.complexity);
+        if (amount <= 0.01f || fillBar) return;
+        const float roll = dice (seed, 41, b), pick = dice (seed, 42, b);
+        const bool ghosts = ! blank (sn) && D.ghosty > 0.08f && s.ghosts > 0.1f;
+        const int last8 = n == 16 ? 14 : n - n / 12, last16 = n - 1;
+
+        auto addKick = [&] { addBest (1, 43u + (uint32_t) b, [&] (int i) { return spotWeight (D.kickSpots, i); }, [&] (int i) { return ! dense && freeForKick (k, sn, i); }, [&] (int i) { k[(size_t) i] = 'o'; }); };
+        auto addGhost = [&] { if (ghosts) addBest (1, 63u + (uint32_t) b, [&] (int i) { return spotWeight (D.ghostSpots, i); }, [&] (int i) { return sn[(size_t) i] == '.'; }, [&] (int i) { sn[(size_t) i] = 'g'; }); };
+        auto dropKick = [&] { for (int i = n - 1; i > 0 && ! dense; --i) if (k[(size_t) i] != '.' && place (i) != Beat && count (k) > 2) { k[(size_t) i] = '.'; break; } };
+        auto openAt = [&] (int i) { if (has ("hHiI", c[(size_t) i])) c[(size_t) i] = 'O'; else if (has ("rR", c[(size_t) i])) c[(size_t) i] = 'b'; };
+
+        switch (b % 4)
+        {
+            case 0:
+                if (b % 8 == 4 && roll < 0.45f * amount) { if (pick < 0.5f + 0.4f * D.ghosty) addGhost(); else addKick(); }
+                break;
+            case 1:
+                if (roll < 0.78f * amount) { if (pick < 0.35f + 0.4f * D.busy) addKick(); else if (ghosts && pick < 0.85f) addGhost(); else openAt (n == 16 ? 6 + 4 * (int) (pick * 20.0f) % 8 : n / 2 - 1); }
+                break;
+            case 2:
+                if (roll < 0.55f * amount) { if (pick < 0.40f) dropKick(); else if (pick < 0.40f + 0.35f * D.openy) openAt (n == 16 ? 10 : n - 1); else addGhost(); }
+                break;
+            default:                                // the turn
+                if (roll < 0.95f * amount)
                 {
-                    const float ease = k[at] == 'o' ? 1.6f : (onBeat ? (i == n / 2 ? 0.0f : 0.45f) : (off8 ? 0.85f : 1.3f));
-                    if (dice (seed, 11, i) < a * ease - 0.15f && ! (dense && a < 0.4f)) k[at] = '.';
+                    if (dense) { if (sn[(size_t) last8] == '.') sn[(size_t) last8] = 'x'; else c[(size_t) (n / 2)] = c[(size_t) (n / 2)] == '.' ? 'c' : 'C'; }
+                    else if (pick < 0.40f && freeForKick (k, sn, last8)) { k[(size_t) last8] = 'x'; if (D.busy > 0.6f && pick < 0.15f && n == 16 && freeForKick (k, sn, 11)) k[11] = 'o'; }
+                    else if (pick < 0.40f + 0.35f * D.openy) openAt (last8);
+                    else if (ghosts) { if (sn[(size_t) last16] == '.') sn[(size_t) last16] = 'm'; if (n == 16 && sn[13] == '.' && D.ghosty > 0.5f) sn[13] = 'g'; }
+                    else if (! blank (sn) && sn[(size_t) last8] == '.') sn[(size_t) last8] = 'm';
                 }
-                if (sn[at] == 'g' || sn[at] == 'm') if (dice (seed, 12, i) < a * 1.4f) sn[at] = '.';
-                if (c[at] != '.' && ! onBeat)
-                {
-                    if (! off8 && a > 0.35f) c[at] = '.';
-                    if (off8 && a > 0.8f) c[at] = '.';
-                    if (has ("oO", c[at]) && n == 16 && a > 0.55f) c[at] = 'h';
-                }
-                if (has ("auvw", t[at]) && a > 0.4f) t[at] = '.';
-            }
-            return;
-        }
-
-        const float a = (x - 0.5f) * 2.0f;
-        if (n == 16)
-        {
-            const bool answer = b % 2 == 1;             // embellish the second bar of each pair a little more
-            for (int i = 1; i < 16; ++i)
-            {
-                const auto at = (size_t) i;
-                const float w = (float) (D.kickSpots[i] - '0') / 9.0f;
-                if (! dense && k[at] == '.' && ! has ("XRKf", sn[at])
-                    && dice (seed, 21, i, answer) < a * w * (0.35f + 0.9f * D.busy) * (answer ? 1.15f : 0.8f))
-                    k[at] = w > 0.55f ? 'x' : 'o';
-
-                const float g = (float) (D.ghostSpots[i] - '0') / 9.0f;
-                if (sn[at] == '.' && t[at] == '.' && dice (seed, 22, i, answer) < a * g * D.ghosty * 1.5f && ! dense)
-                    sn[at] = 'g';
-
-                if (i % 4 == 2 && has ("hH", c[at]) && dice (seed, 23, i, b % 4) < a * D.openy * 0.35f)
-                    c[at] = 'O';
-                if (i % 2 == 1 && c[at] == '.' && has ("hH", c[at - 1]) && dice (seed, 24, i, answer) < (a - 0.25f) * 0.45f)
-                    c[at] = 'i';
-            }
-        }
-        else if (! dense)
-        {
-            const int u = n / 12;
-            for (int i = 1; i < 12; ++i)
-            {
-                const auto at = (size_t) (i * u);
-                if (i % 3 == 2 && sn[at] == '.' && dice (seed, 25, i, b % 2) < a * D.ghosty) sn[at] = 'g';
-                if (i % 3 == 2 && k[at] == '.' && dice (seed, 26, i, b % 2) < a * D.busy * 0.5f) k[at] = 'o';
-            }
-        }
-
-        // small turnarounds at the end of a four-bar thought
-        if (b % 4 == 3 && ! fillBar && n == 16)
-        {
-            const float roll = dice (seed, 31, b);
-            if (roll < 0.35f + 0.3f * a && k[14] == '.' && ! has ("XRKf", sn[14]) && ! dense) k[14] = 'o';
-            else if (roll > 0.75f - 0.2f * a && has ("hH", c[14])) c[14] = 'O';
         }
     }
 
@@ -782,14 +948,14 @@ private:
         for (int i = 0; i < n; ++i)
         {
             auto& ch = sn[(size_t) i];
-            if (ch == 'g' && g < 0.5f && dice (seed, 41, i) > g * 2.0f - 0.02f) ch = '.';
+            if (ch == 'g' && g < 0.5f && dice (seed, 45, i) > g * 2.0f - 0.02f) ch = '.';
             // nobody plays every ghost note every time
-            else if (ch == 'g' && ! machine && g < 0.9f && dice (seed, 42, i, b) < 0.12f * s.humanize) ch = '.';
+            else if (ch == 'g' && ! machine && g < 0.9f && dice (seed, 46, i, b) < 0.16f * std::min (1.0f, s.humanize * 2.0f)) ch = '.';
         }
-        if (g > 0.5f && n == 16 && ! blank (sn))
-            for (int i = 1; i < 16; ++i)
+        if (g > 0.5f && ! blank (sn))
+            for (int i = 1; i < n; ++i)
                 if (sn[(size_t) i] == '.' && ! has ("CEn", c[(size_t) i])
-                    && dice (seed, 43, i, b % 2) < (g - 0.5f) * 1.7f * (float) (D.ghostSpots[i] - '0' + 1) / 9.0f * (0.35f + D.ghosty))
+                    && dice (seed, 47, i, b % 2) < (g - 0.5f) * 1.7f * (spotWeight (D.ghostSpots, i) + 0.11f) * (0.35f + D.ghosty))
                     sn[(size_t) i] = 'g';
         if (g <= 0.02f)
             std::replace (sn.begin(), sn.end(), 'g', '.');
@@ -801,24 +967,72 @@ private:
         if (h > 0.5f)
         {
             const float a = (h - 0.5f) * 2.0f;
-            for (auto& ch : c)
+            for (int i = 0; i < n; ++i)
             {
-                if (ch == 'i' && a > 0.4f) ch = 'h';
-                if (ch == 'H' && a > 0.15f) ch = 'L';
-                else if (ch == 'h' && a > 0.45f) ch = 'l';
-                if (ch == 'L' && a > 0.7f) ch = 'O';
-                else if (ch == 'l' && a > 0.88f) ch = 'o';
+                auto& ch = c[(size_t) i];
+                const float late = 0.18f * dice (seed, 48, i);      // steps open up one after another
+                if (ch == 'i' && a > 0.35f + late) ch = 'h';
+                if (ch == 'H' && a > 0.10f + late) ch = 'L';
+                else if (ch == 'h' && a > 0.40f + late) ch = 'l';
+                if (ch == 'L' && a > 0.62f + late) ch = 'O';
+                else if (ch == 'l' && a > 0.80f + late) ch = 'o';
             }
         }
         else if (h < 0.5f)
         {
             const float a = (0.5f - h) * 2.0f;
-            for (auto& ch : c)
+            for (int i = 0; i < n; ++i)
             {
-                if (ch == 'l' && a > 0.2f) ch = 'h';
-                if (ch == 'L' && a > 0.2f) ch = 'H';
-                if (ch == 'o' && a > 0.4f) ch = a > 0.7f ? 'h' : 'l';
-                if (ch == 'O' && a > 0.4f) ch = a > 0.7f ? 'H' : 'L';
+                auto& ch = c[(size_t) i];
+                const float late = 0.18f * dice (seed, 48, i);
+                if (ch == 'l' && a > 0.12f + late) ch = 'h';
+                if (ch == 'L' && a > 0.12f + late) ch = 'H';
+                if (ch == 'o' && a > 0.34f + late) ch = a > 0.62f + late ? 'h' : 'l';
+                if (ch == 'O' && a > 0.34f + late) ch = a > 0.62f + late ? 'H' : 'L';
+            }
+        }
+    }
+
+    // Pad height changes what is played, not just how hard: quiet drummers close the hats and
+    // come off the crashes, loud ones open up.
+    void loudness (std::string& c) const
+    {
+        const float y = s.intensity;
+        if (y < 0.36f)
+        {
+            const float a = (0.36f - y) / 0.36f;
+            for (int i = 0; i < n; ++i)
+            {
+                auto& ch = c[(size_t) i];
+                const float late = 0.15f * dice (seed, 49, i);
+                if (ch == 'L' && a > 0.05f + late) ch = 'H';
+                if (ch == 'l' && a > 0.10f + late) ch = 'h';
+                if (s.hands == Hands::Auto || s.hands == Hands::Hat)
+                {
+                    if (ch == 'O' && a > 0.40f + late) ch = 'H';
+                    if (ch == 'o' && a > 0.30f + late) ch = 'h';
+                }
+                if (s.hands == Hands::Auto)
+                {
+                    if (has ("ce", ch) && a > 0.12f + late) ch = 'r';
+                    if (has ("CEn", ch) && a > 0.35f + late) ch = 'R';
+                    if (ch == 'b' && a > 0.60f + late) ch = 'R';
+                }
+            }
+        }
+        else if (y > 0.74f && ! machine && s.hands == Hands::Auto && s.hats > 0.35f)
+        {
+            const float a = (y - 0.74f) / 0.26f * (0.55f + 0.75f * D.openy);
+            const bool sixteenths = count (c) > (n == 16 ? 9 : 7);
+            for (int i = 0; i < n; ++i)
+            {
+                auto& ch = c[(size_t) i];
+                const float late = 0.15f * dice (seed, 49, i);
+                if (ch == 'H' && a > 0.12f + late) ch = 'L';
+                else if (ch == 'h' && ! sixteenths && a > 0.42f + late) ch = 'l';
+                else if (ch == 'r' && place (i) == Beat && a > 0.35f + late) ch = 'b';
+                if (ch == 'L' && a > 0.62f + late) ch = 'O';
+                else if (ch == 'l' && a > 0.82f + late) ch = 'o';
             }
         }
     }
@@ -829,15 +1043,16 @@ private:
         if (ch == '.' || ! voiceFor (laneId, ch, h.voice, h.level, h.tap)) return;
         h.beat = beat;
         h.accent = (ch >= 'A' && ch <= 'Z') || (laneId == 's' && has ("fd", ch));
+        h.alt = standIn (h.voice, laneId);
         if (weakHand) h.level *= 0.88f;
         if (laneId == 's' && has ("fdK", ch))
         {
             Hit g = h;
             g.accent = false;
-            if (ch == 'K') { g.voice = Clap; g.level = 0.78f; out.push_back (g); }
+            if (ch == 'K') { g.voice = Clap; g.level = 0.78f; g.alt = kSilent; out.push_back (g); }
             else
             {
-                g.tap = true; g.level = 0.38f; g.ms = -27.0f; out.push_back (g);
+                g.tap = g.ownMs = true; g.level = 0.38f; g.ms = -27.0f; out.push_back (g);
                 if (ch == 'd') { g.level = 0.33f; g.ms = -58.0f; out.push_back (g); }
             }
         }
@@ -846,6 +1061,38 @@ private:
             Hit g = h; g.beat += 0.125; g.level *= 0.9f; out.push_back (g);
         }
         out.push_back (h);
+    }
+
+    // where a part goes when the kit doesn't have that drum
+    uint8_t standIn (int voice, char laneId) const
+    {
+        switch (voice)
+        {
+            case Rim: case SideStick: return Snare;
+            case HatHalf: return HatOpen;
+            case HatPedal: return HatClosed;
+            case RideBell: return Ride;
+            case Crash2: case China: case Splash: return Crash1;
+            case TomLow: return TomMid;
+            case Clap: return laneId == 's' || noSnare ? (uint8_t) Snare : kSilent;
+            case Tamb: case Cowbell: case Shaker: return noHand ? (uint8_t) HatClosed : kSilent;    // the only timekeeper: keep time on the hat
+            default: return kSilent;
+        }
+    }
+
+    void steadyParts (std::vector<Hit>& out) const
+    {
+        const double off = n == 16 ? 0.5 : 2.0 / 3.0;
+        auto put = [&] (int voice, double beat, float level) { Hit h {}; h.voice = voice; h.beat = beat; h.level = level; out.push_back (h); };
+        for (int q = 0; q < 4; ++q)
+        {
+            const float back = q % 2 == 1 ? 1.10f : 1.0f;
+            put (PulseBeat, q, 0.66f * back);
+            put (Pulse8, q, 0.62f * back); put (Pulse8, q + off, 0.48f);
+            put (PulseOff, q + off, 0.66f);
+            if (n == 16) { put (Pulse16, q, 0.58f * back); put (Pulse16, q + 0.25, 0.34f); put (Pulse16, q + 0.5, 0.48f); put (Pulse16, q + 0.75, 0.37f); }
+            else { put (Pulse16, q, 0.58f * back); put (Pulse16, q + 1.0 / 3.0, 0.36f); put (Pulse16, q + 2.0 / 3.0, 0.46f); }
+        }
     }
 
     void addFill (const FillDef& f, int beats, std::vector<Hit>& out) const
@@ -874,13 +1121,23 @@ private:
     const Slot& s;
     const DrummerDef& D;
     Lanes L;
-    uint32_t seed;
-    Rng human;
+    uint32_t seed, who;
     bool machine;
+    double bpm;
     int n = 16;
-    float driftV[3] = {}, driftT[3] = {};
+    bool noHand = false, noSnare = false;
+    float tempoScale = 1.0f;
     int lastVel[NumVoices] = {};
 };
+
+// The pad also colours the fills: a busy, loud drummer doesn't suddenly play timid ones.
+Slot withPad (const Slot& in)
+{
+    Slot s = in;
+    s.fillComplexity = clamp01 (in.fillComplexity + (in.complexity - 0.5f) * 0.55f);
+    s.fillIntensity = clamp01 (in.fillIntensity + (in.intensity - 0.62f) * 0.5f);
+    return s;
+}
 
 void finish (Performance& p)
 {
@@ -972,11 +1229,12 @@ std::vector<uint8_t> grooveToSteps (const Slot& s, bool snare, int seqBars)
     return out;
 }
 
-Performance perform (const Slot& s, int bars)
+Performance perform (const Slot& in, int bars, double bpm)
 {
+    const Slot s = withPad (in);
     Performance p;
     p.lengthBeats = bars * 4.0;
-    Playing player (s);
+    Playing player (s, bpm);
     const FillDef* lastFill = nullptr;
 
     auto fillAt = [&] (int b) { return s.fillEvery > 0 && (b + 1) % s.fillEvery == 0; };
@@ -1004,11 +1262,12 @@ Performance perform (const Slot& s, int bars)
     return p;
 }
 
-Performance performFills (const Slot& s)
+Performance performFills (const Slot& in, double bpm)
 {
+    const Slot s = withPad (in);
     Performance p;
     p.lengthBeats = 16.0;
-    Playing player (s);
+    Playing player (s, bpm);
     const FillDef* last = nullptr;
     for (int b = 0; b < 4; ++b)
     {

@@ -134,7 +134,8 @@ struct Knob : juce::Component
 // ---------------------------------------------------------------- complexity / intensity pad
 struct Pad : juce::Component
 {
-    float x = 0.5f, y = 0.5f; std::function<void (float, float)> onChange;
+    float x = 0.5f, y = 0.62f; std::function<void (float, float)> onChange;
+    static constexpr float homeX = 0.5f, homeY = 0.62f;        // the groove exactly as written
     Pad() { setTitle ("Complexity and intensity"); }
     void set (float a, float b) { if (a != x || b != y) { x = a; y = b; repaint(); } }
     void paint (Graphics& g) override
@@ -145,6 +146,7 @@ struct Pad : juce::Component
         for (int i = 1; i < 8; ++i)
             for (int j = 1; j < 6; ++j)
             {
+                if (j == 3 && (i == 1 || i == 7)) continue;         // room for the labels
                 const float u = (float) i / 8.0f, v = (float) j / 6.0f;
                 const float near = juce::jmax (0.0f, 1.0f - std::hypot ((u - x) * 1.5f, v - y) * 2.2f);
                 const float s = 2.0f + 2.5f * u + 4.0f * near;
@@ -155,12 +157,21 @@ struct Pad : juce::Component
         write (g, "Softer", r.reduced (10, 6), body (13.0f), muted, juce::Justification::centredBottom);
         write (g, "Simpler", r.reduced (10, 6), body (13.0f), muted, juce::Justification::centredLeft);
         write (g, "Busier", r.reduced (10, 6), body (13.0f), muted, juce::Justification::centredRight);
-        const auto p = dot (r);
+        const auto p = dot (r, x, y), home = dot (r, homeX, homeY);
+        g.setColour (lilac.withAlpha (0.35f)); g.drawEllipse (Rectangle<float> (15, 15).withCentre (home), 1.5f);
+        if (held)
+        {
+            auto say = [] (float v, float mid, const char* less, const char* more) { const int d = juce::roundToInt ((v - mid) / (v < mid ? mid : 1.0f - mid) * 100.0f); return std::abs (d) < 7 ? String ("as written") : String (d < 0 ? less : more) + " " + String (std::abs (d)); };
+            auto tag = Rectangle<float> (r.getX() + 8, y > 0.72f ? r.getBottom() - 32 : r.getY() + 8, r.getWidth() - 16, 24);
+            g.setColour (ink.withAlpha (0.75f)); g.fillRoundedRectangle (tag, 5);
+            write (g, say (x, homeX, "Simpler", "Busier") + "   /   " + say (y, homeY, "Softer", "Louder"), tag, bold (14.0f), text, juce::Justification::centred);
+            g.setColour (lilac.withAlpha (0.25f)); g.fillRect (p.x - 0.5f, r.getY(), 1.0f, r.getHeight()); g.fillRect (r.getX(), p.y - 0.5f, r.getWidth(), 1.0f);
+        }
         g.setColour (purple.withAlpha (0.25f)); g.fillEllipse (Rectangle<float> (held ? 58.0f : 44.0f, held ? 58.0f : 44.0f).withCentre (p));
         g.setColour (purple); g.fillEllipse (Rectangle<float> (26, 26).withCentre (p));
         g.setColour (text); g.drawEllipse (Rectangle<float> (26, 26).withCentre (p), 2.0f);
     }
-    juce::Point<float> dot (Rectangle<float> r) const { r = r.reduced (15); return { r.getX() + r.getWidth() * x, r.getBottom() - r.getHeight() * y }; }
+    juce::Point<float> dot (Rectangle<float> r, float x, float y) const { r = r.reduced (15); return { r.getX() + r.getWidth() * x, r.getBottom() - r.getHeight() * y }; }
     void mouseDown (const juce::MouseEvent& e) override { held = true; mouseDrag (e); repaint(); }
     void mouseUp (const juce::MouseEvent&) override { held = false; repaint(); }
     void mouseDrag (const juce::MouseEvent& e) override
@@ -168,8 +179,11 @@ struct Pad : juce::Component
         auto r = getLocalBounds().toFloat().reduced (15.5f);
         x = juce::jlimit (0.0f, 1.0f, (e.position.x - r.getX()) / r.getWidth());
         y = juce::jlimit (0.0f, 1.0f, (r.getBottom() - e.position.y) / r.getHeight());
+        if (std::abs (x - homeX) < 0.025f) x = homeX;           // settles gently on "as written"
+        if (std::abs (y - homeY) < 0.02f) y = homeY;
         repaint(); if (onChange) onChange (x, y);
     }
+    void mouseDoubleClick (const juce::MouseEvent&) override { x = homeX; y = homeY; repaint(); if (onChange) onChange (x, y); }
     bool held = false;
 };
 
@@ -190,5 +204,44 @@ struct Stepper : juce::Component
         write (g, shown, r.reduced (40, 0), bold (15.0f), text, juce::Justification::centred);
     }
     void mouseDown (const juce::MouseEvent& e) override { if (onStep) { if (e.x < 48) onStep (-1); else if (e.x > getWidth() - 48) onStep (1); } }
+};
+
+// ---------------------------------------------------------------- scrolling list of saved things
+struct PresetList : juce::Component
+{
+    juce::StringArray items; int index = -1, fixed = 0; String active, empty; float scroll = 0, startScroll = 0; bool dragged = false;
+    std::function<void()> onSelect, onOpen;
+    static constexpr float rowH = 34.0f;
+    void set (const juce::StringArray& all, const String& loaded)
+    {
+        const auto was = chosen(); items = all; active = loaded;
+        index = items.indexOf (was.isNotEmpty() ? was : loaded, true); if (index < 0) index = items.indexOf (loaded, true);
+        clamp(); repaint();
+    }
+    String chosen() const { return juce::isPositiveAndBelow (index, items.size()) ? items[index] : String(); }
+    void clamp() { scroll = juce::jlimit (0.0f, juce::jmax (0.0f, rowH * (float) items.size() - (float) getHeight() + 6.0f), scroll); }
+    void resized() override { clamp(); }
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat(); g.setColour (ink); g.fillRoundedRectangle (r, 7);
+        if (items.isEmpty()) { g.setColour (muted); g.setFont (body (15.0f)); g.drawFittedText (empty, r.reduced (18).toNearestInt(), juce::Justification::centred, 4); return; }
+        juce::Path clip; clip.addRoundedRectangle (r.reduced (1), 6); g.reduceClipRegion (clip);
+        for (int i = 0; i < items.size(); ++i)
+        {
+            auto c = Rectangle<float> (3, 3 + rowH * (float) i - scroll, r.getWidth() - 6, rowH - 3); if (c.getBottom() < 0 || c.getY() > r.getBottom()) continue;
+            const bool on = i == index;
+            g.setColour (on ? deep : raised); g.fillRoundedRectangle (c, 5); if (on) { g.setColour (purple); g.drawRoundedRectangle (c.reduced (0.75f), 5, 1.5f); }
+            auto t = c.reduced (10, 0);
+            if (items[i].equalsIgnoreCase (active)) { g.setColour (purple); g.fillEllipse (Rectangle<float> (7, 7).withCentre ({ t.getRight() - 4, t.getCentreY() })); t.removeFromRight (14); }
+            write (g, items[i], t, bold (15.0f), i < fixed ? lilac : text);
+        }
+        const float all = rowH * (float) items.size();
+        if (all > r.getHeight()) { const float h = r.getHeight() * r.getHeight() / all; g.setColour (muted.withAlpha (0.5f)); g.fillRoundedRectangle (r.getRight() - 5, r.getHeight() * scroll / all, 3, h, 1.5f); }
+    }
+    void mouseDown (const juce::MouseEvent&) override { startScroll = scroll; dragged = false; }
+    void mouseDrag (const juce::MouseEvent& e) override { if (std::abs (e.getDistanceFromDragStartY()) > 7) dragged = true; if (dragged) { scroll = startScroll - (float) e.getDistanceFromDragStartY(); clamp(); repaint(); } }
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override { scroll -= w.deltaY * 120.0f; clamp(); repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override { if (dragged) return; const int i = (int) ((e.position.y - 3 + scroll) / rowH); if (juce::isPositiveAndBelow (i, items.size())) { index = i; repaint(); if (onSelect) onSelect(); } }
+    void mouseDoubleClick (const juce::MouseEvent&) override { if (index >= 0 && onOpen) onOpen(); }
 };
 } // namespace ui

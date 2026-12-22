@@ -20,15 +20,18 @@ Put DRM3R in the MIDI FX slot of the track that holds your drum sampler, and pre
 
 - **Slots**: 20 grooves with names. Keys C2 to G3 switch between them (G#3 = fill, A3 = stop). Arrange a song with a MIDI clip of slot notes, or tap slots live; a tapped slot waits for the next bar.
 - **Shuffle**: a new variation of the same groove by the same drummer. **Back** returns to the one before.
-- **Pad**: right is busier, up is louder. The knobs below shape swing, feel, humanize, dynamics, ghost notes, hats and fills.
+- **Pad**: right is busier, left is simpler. Up is louder and looser (hats open up), down is softer and tighter (hats close, crashes become rides, accents drop more than ghost notes). The small ring marks the groove as written; double-tap to go back to it. The knobs below shape swing, feel, humanize, dynamics, ghost notes, hats and fills.
 - **Your own kick and snare**: tap steps in the Kick or Snare row. High in the step is an accent, low is soft. The drummer keeps playing everything else.
 - **Mute** a part by tapping its name; tap the triangle to hear that drum.
-- **Drag**: choose how many bars, then hold the purple bar and drag it to a track. Tap it to share the file instead.
+- **Drag**: next to the logo. Choose how many bars, then hold the purple bar and drag it to a track. Tap it to share the file instead.
 - **Drummer off**: once your clips are on the track, switch the drummer off. Your own MIDI then plays straight through to the sampler.
-- **Kit map**: pick a drum, tap pads until you hear it, then Next drum.
+- **Kit map**: nine basic drums. Pick one, tap pads until you hear it, then Next drum. Under **Extras** you can add up to eight more: name it, choose what it plays, tap its pad, switch it on or off. Parts for drums you don't have move to the nearest one you do. Save as many kit maps as you like.
+- **Presets**: a snapshot of everything, or everything but the kit map when loading.
+
+Presets and kit maps are stored with the plugin on the iPad, so every project sees them. Sideloading again over the top keeps them; deleting the app deletes them. Each project also saves its own copy of the full set-up. The standalone app keeps a separate list.
 
 ## How it is built
 
-`Source/engine` is plain C++ with no dependencies: the grooves (`content/`), the performer (feel, touch, fills) and the real-time player. `tests` checks that every groove is unique and playable with two hands, among other things. `Source/plugin` is the JUCE plugin and screen. `tools/SimHost` loads the finished AUv3 in an iPad simulator on every build.
+`Source/engine` is plain C++ with no dependencies: the grooves (`content/`), the performer (feel, touch, fills) and the real-time player. `tests` checks that every groove is unique and playable with two hands, among other things. `Source/plugin` is the JUCE plugin and screen. `tools/PluginCheck` drives the screen and tests presets, `tools/Audit` measures how human the playing is, and `tools/SimHost` loads the finished AUv3 in an iPad simulator on every build.
 
 Fonts: Big Shoulders Display and Barlow (SIL Open Font License, see `Assets`).

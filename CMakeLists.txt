@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 if(APPLE)
-    project(DRM3R VERSION 1.0.0 LANGUAGES C CXX OBJC OBJCXX)
+    project(DRM3R VERSION 1.1.0 LANGUAGES C CXX OBJC OBJCXX)
 else()
-    project(DRM3R VERSION 1.0.0 LANGUAGES C CXX)
+    project(DRM3R VERSION 1.1.0 LANGUAGES C CXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -53,7 +53,8 @@ if(DRM3R_PLUGIN)
     target_sources(DRM3R PRIVATE ${ENGINE}
         Source/plugin/Processor.cpp
         Source/plugin/Editor.cpp
-        Source/plugin/PreviewKit.cpp)
+        Source/plugin/PreviewKit.cpp
+        Source/plugin/Presets.cpp)
     if(IOS)
         target_sources(DRM3R PRIVATE Source/plugin/MidiDrag.mm)
         set_source_files_properties(Source/plugin/MidiDrag.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
@@ -76,9 +77,11 @@ endif()
 
 option(DRM3R_SCREENS "Build the screenshot tool" OFF)
 if(DRM3R_SCREENS)
-    juce_add_console_app(Screens)
-    target_sources(Screens PRIVATE tools/Screens.cpp)
-    target_include_directories(Screens PRIVATE $<TARGET_PROPERTY:DRM3R,INCLUDE_DIRECTORIES>)
-    target_compile_definitions(Screens PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1 $<TARGET_PROPERTY:DRM3R,COMPILE_DEFINITIONS>)
-    target_link_libraries(Screens PRIVATE DRM3R DRM3RAssets)
+    foreach(tool Screens PluginCheck)
+        juce_add_console_app(${tool})
+        target_sources(${tool} PRIVATE tools/${tool}.cpp)
+        target_include_directories(${tool} PRIVATE $<TARGET_PROPERTY:DRM3R,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(${tool} PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1 $<TARGET_PROPERTY:DRM3R,COMPILE_DEFINITIONS>)
+        target_link_libraries(${tool} PRIVATE DRM3R DRM3RAssets)
+    endforeach()
 endif()

@@ -59,7 +59,7 @@ jobs:
   simulator:
     name: Load the AUv3 in an iPad simulator
     needs: ipad
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 60
     permissions:
       contents: write
@@ -69,7 +69,7 @@ jobs:
         run: |
           set -o pipefail
           X=$(ls -d /Applications/Xcode_[0-9]*.app | grep -vi beta | sort -V | tail -1); sudo xcode-select -s "$X"
-          cmake -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_SYSROOT=iphonesimulator \
+          cmake -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_ARCHITECTURES=$(uname -m) -DCMAKE_OSX_SYSROOT=iphonesimulator \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="-" -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_STYLE=Manual
           cmake --build build --config Release --target DRM3R_Standalone -- -sdk iphonesimulator -quiet 2>&1 | tail -60
       - name: Run it in a host
@@ -77,7 +77,7 @@ jobs:
           set -euo pipefail
           APP=$(find build -type d -name DRM3R.app | head -1); ls "$APP/PlugIns"
           mkdir -p SimHost.app; cp tools/SimHost/Info.plist SimHost.app/
-          xcrun -sdk iphonesimulator clang++ -std=c++17 -fobjc-arc -arch arm64 -mios-simulator-version-min=16.0 tools/SimHost/main.mm -o SimHost.app/SimHost \
+          xcrun -sdk iphonesimulator clang++ -std=c++17 -fobjc-arc -arch $(uname -m) -mios-simulator-version-min=16.0 tools/SimHost/main.mm -o SimHost.app/SimHost \
             -framework UIKit -framework AVFoundation -framework AudioToolbox -framework CoreAudioKit -framework Foundation
           codesign --force --sign - SimHost.app
           mkdir -p shots; xcrun simctl list runtimes | tee shots/runtimes.txt; DEV=$(xcrun simctl list devices available | grep -E "iPad (Pro|Air)" | tail -1 | grep -oE "[0-9A-F-]{36}")

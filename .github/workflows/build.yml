@@ -21,7 +21,7 @@ jobs:
 
   ipad:
     name: iPad app and AUv3 (.ipa)
-    runs-on: macos-latest
+    runs-on: macos-15-intel      # cross-compiles for the iPad; a quieter queue than the Apple-silicon machines
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +61,8 @@ jobs:
     needs: ipad
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Build for the simulator
@@ -92,10 +94,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: simulator-check, path: shots }
+      - name: Keep the result on the "simulator-check" branch
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          cd shots; git init -q -b simulator-check; git add -A
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -qm "Simulator check of $GITHUB_SHA"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" simulator-check
 
   publish:
     name: Put the latest build on the "builds" branch
-    needs: [engine-tests, ipad, simulator]
+    needs: [engine-tests, ipad]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -105,7 +113,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { path: got }
       - run: |
-          mkdir out; cp got/DRM3R-iPad/DRM3R.ipa got/DRM3R-iPad/build.txt out/; cp -r got/simulator-check out/simulator-check
+          mkdir out; cp got/DRM3R-iPad/DRM3R.ipa got/DRM3R-iPad/build.txt out/
           cd out; git init -q -b builds; git add -A
           git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -qm "Build of $GITHUB_SHA"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" builds

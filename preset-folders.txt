@@ -1,0 +1,6 @@
+Containers/Data/PluginKitPlugin/F26C4C2A-3029-43A1-8AA7-453B4D7E418B/Library/DRM3R/Favorites
+Containers/Data/PluginKitPlugin/F26C4C2A-3029-43A1-8AA7-453B4D7E418B/Library/DRM3R/Kit Maps
+Containers/Data/PluginKitPlugin/F26C4C2A-3029-43A1-8AA7-453B4D7E418B/Library/DRM3R/Presets
+Containers/Data/Application/816DDBDA-F75A-4A2E-82B1-790B3EAB07B7/Library/DRM3R/Favorites
+Containers/Data/Application/816DDBDA-F75A-4A2E-82B1-790B3EAB07B7/Library/DRM3R/Kit Maps
+Containers/Data/Application/816DDBDA-F75A-4A2E-82B1-790B3EAB07B7/Library/DRM3R/Presets

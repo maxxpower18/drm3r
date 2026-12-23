@@ -1,0 +1,7 @@
+SIMHOST components found: 1
+SIMHOST loaded: DRM3R, MIDI outputs: (
+    "MIDI Out"
+)
+SIMHOST rendered 8 bars at 44100 Hz, status 0, note-ons 119, note-offs 119, quiet 14, loud 32
+SIMHOST saved state: yes
+SIMHOST PASS

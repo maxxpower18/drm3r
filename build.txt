@@ -1,0 +1,4 @@
+Xcode 26.3
+Build version 17C529
+iOS SDK 26.2
+commit e88c139e3648710438a778d5fffda4e0456ee532

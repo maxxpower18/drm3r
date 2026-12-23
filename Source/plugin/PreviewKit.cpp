@@ -91,6 +91,7 @@ void PreviewKit::render (juce::AudioBuffer<float>& b)
 {
     static const float pan[NumVoices] = { 0, 0, 0, .05f, -.35f, -.35f, -.35f, -.35f, .4f, .4f, -.5f, .5f, .6f, -.2f, -.25f, .05f, .25f, .45f, .1f, -.3f, .3f, .35f, .3f, .3f, .3f, .3f };
     const int n = b.getNumSamples(), ch = b.getNumChannels();
+    float* outL = b.getWritePointer (0); float* outR = ch > 1 ? b.getWritePointer (1) : nullptr;
     for (auto& r : rings)
     {
         if (r.voice < 0) continue;
@@ -102,8 +103,8 @@ void PreviewKit::render (juce::AudioBuffer<float>& b)
             if (r.pos >= (int) s.size() || r.fade < 0.001f) { r.voice = -1; break; }
             const float x = s[(size_t) r.pos++] * r.fade;
             if (r.choked) r.fade *= 0.992f;
-            b.addSample (0, i, x * l);
-            if (ch > 1) b.addSample (1, i, x * rr);
+            outL[i] += x * l;
+            if (outR != nullptr) outR[i] += x * rr;
         }
     }
 }

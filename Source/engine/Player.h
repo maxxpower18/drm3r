@@ -2,11 +2,17 @@
 #pragma once
 #include "Types.h"
 #include <atomic>
+#include <bitset>
 #include <memory>
 
 namespace drm
 {
-struct SlotAudio { Performance main, fill; };
+struct SlotAudio
+{
+    Performance main, fill;
+    struct Mark { double beat; int slot; };
+    std::vector<Mark> marks;            // songs only: which slot plays from where
+};
 
 struct MidiIn  { int sample; int note; int velocity; bool on; int channel; };
 struct MidiOut { int sample; int note; int velocity; int channel; };      // velocity 0 = note off
@@ -29,6 +35,7 @@ public:
 
     // ---- message thread
     void setSlot (int index, std::unique_ptr<SlotAudio>);
+    void setSong (std::unique_ptr<SlotAudio> s) { setSlot (kSong, std::move (s)); }
     void collectGarbage();
 
     std::atomic<bool> enabled { true }, switchOnBar { true }, learning { false };
@@ -36,11 +43,17 @@ public:
     void setKit (const KitView&);
     std::atomic<int> requestSlot { -1 };        // from the screen
     std::atomic<bool> requestFill { false }, preview { false };
-    std::atomic<int> auditionNote { -1 };
+    std::atomic<int> auditionNote { -1 };       // note + 128 * velocity
+    std::atomic<bool> songOn { false }, previewSong { false };  // follow the song in the DAW / with the Preview button
+    std::atomic<double> songStart { 0.0 };      // where the song sits in the project, in beats
+    std::atomic<double> previewSeek { -1.0 };   // jump there, if Preview is playing the song
+    std::atomic<double> previewFrom { 0.0 };    // where Preview starts in the song
+    void allNotesOff() { releaseKeys = true; }  // audio thread: the host asked for silence
 
     // ---- for the screen
     std::atomic<int> playingSlot { -1 }, queuedSlot { -1 }, lastNoteIn { -1 };
     std::atomic<double> position { -1.0 };      // beats into the slot, -1 when silent
+    std::atomic<double> songPosition { -1.0 };  // beats into the song, -1 when it isn't playing
     std::array<std::atomic<uint32_t>, NumVoices> hitCount {};
     std::array<std::atomic<int>, NumVoices> hitVel {};
 
@@ -48,12 +61,19 @@ public:
     void process (const Host&, int numSamples, const std::vector<MidiIn>& in, std::vector<MidiOut>& out);
     int currentSlot() const { return slot; }
 
+    static constexpr int kSong = kNumSlots;     // the song sits behind the last slot
     static constexpr int kFillOffset = kNumSlots, kStopOffset = kNumSlots + 1;
 
 private:
     struct Active { int note = -1, channel = 10, left = 0; };
 
-    void render (double t0, double t1, double blockStart, double beatsPerSample, int numSamples, std::vector<MidiOut>&);
+    struct Block { double start = 0, beatsPerSample = 0; int samples = 0; };
+    void emit (const Performance&, double origin, bool loops, double from, double to, double notBefore, double notAfter, const Block&, std::vector<MidiOut>&);
+    void crashInto (double from, double to, const Block&, std::vector<MidiOut>&);
+    void playSong (double t0, double t1, bool jumped, const Block&, const std::vector<MidiIn>&, std::vector<MidiOut>&);
+    void passOn (const MidiIn&, std::vector<MidiOut>&);
+    bool wasPassed (const MidiIn& e) const { return ! e.on && passed[(size_t) ((e.channel - 1) * 128 + e.note)]; }
+    void render (double t0, double t1, const Block&, std::vector<MidiOut>&);
     void play (int voice, int alt, int vel, int sample, std::vector<MidiOut>&, bool grace = false);
     KitView readKit() const;
     void noteOn (int note, int vel, int channel, int sample, std::vector<MidiOut>&);
@@ -62,13 +82,15 @@ private:
     void trigger (int newSlot, double at);
     double barOf (double ppq) const;
 
-    std::array<std::atomic<SlotAudio*>, kNumSlots> incoming;
-    std::array<SlotAudio*, kNumSlots> current {};
+    std::array<std::atomic<SlotAudio*>, kNumSlots + 1> incoming;
+    std::array<SlotAudio*, kNumSlots + 1> current {};
     static constexpr int kTrash = 256;
     std::array<SlotAudio*, kTrash> trash {};
     std::atomic<int> trashWrite { 0 }, trashRead { 0 };
 
     std::array<Active, 64> active;
+    std::bitset<16 * 128> passed;   // your own notes currently sounding: their note-offs must always get through
+    bool releaseKeys = false, wasSong = false;
     int heldStack[32] = {}; int heldCount = 0;
 
     int slot = 0;                   // what plays (Follow) / last triggered (Keys)
@@ -81,6 +103,7 @@ private:
     double bpm = 120, sampleRate = 48000;
     // the kit crosses to the audio thread as plain numbers
     std::array<std::atomic<int>, kBasics> kitNotes;
+    std::array<std::atomic<int>, kOutputs> kitTrims;
     std::array<std::atomic<int>, kExtras> kitExtras;    // note * 256 + role, 0 = off
     std::atomic<int> kitChannel { 10 }, kitMin { 1 }, kitMax { 127 };
     KitView kit;

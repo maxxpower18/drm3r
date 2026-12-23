@@ -53,8 +53,14 @@ struct Drm3rEditor::Page : juce::Component
         }
         int at (juce::Point<float> q) const { for (int i = 0; i < kNumSlots; ++i) if (cell (i).expanded (2.5f).contains (q)) return i; return -1; }
         void mouseDown (const juce::MouseEvent& e) override { down = at (e.position); repaint(); }
-        void mouseUp (const juce::MouseEvent& e) override { const int i = at (e.position); if (i >= 0 && i == down) { o.p.select (i, true); o.refresh(); } down = -1; repaint(); }
-        void mouseDoubleClick (const juce::MouseEvent& e) override { if (at (e.position) >= 0) o.startRename(); }
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            const int i = at (e.position), was = down; down = -1; repaint();
+            if (i < 0 || i != was) return;
+            if (o.songPage.isVisible()) o.songPage.add (i);         // while building a song, slots are the bricks
+            else { o.p.select (i, true); o.refresh(); }
+        }
+        void mouseDoubleClick (const juce::MouseEvent& e) override { if (at (e.position) >= 0 && ! o.songPage.isVisible()) o.startRename(); }
     } slots { *this };
 
     // ============================================================ genres
@@ -81,7 +87,7 @@ struct Drm3rEditor::Page : juce::Component
         void mouseUp (const juce::MouseEvent& e) override
         {
             for (int i = 0; i < kNumGenres; ++i) if (cell (i).contains (e.position) && i != o.p.current().genre)
-            { o.p.edit ([i] (Slot& s) { s.genre = i; s.shuffle = 0; }); o.refresh(); break; }
+            { o.p.forgetPast(); o.p.edit ([i] (Slot& s) { s.genre = i; s.take.fill (0); }); o.refresh(); break; }
         }
     } genres { *this };
 
@@ -128,7 +134,7 @@ struct Drm3rEditor::Page : juce::Component
         void mouseUp (const juce::MouseEvent& e) override
         {
             for (int i = 0; i < 3; ++i) if (cell (i).contains (e.position) && i != o.p.current().drummer)
-            { o.p.edit ([i] (Slot& s) { s.drummer = i; s.shuffle = 0; }); o.refresh(); break; }
+            { o.p.forgetPast(); o.p.edit ([i] (Slot& s) { s.drummer = i; s.take.fill (0); }); o.refresh(); break; }
         }
     } drummers { *this };
 
@@ -136,10 +142,33 @@ struct Drm3rEditor::Page : juce::Component
     struct Patterns : juce::Component
     {
         Page& o; std::array<Lanes, 25> art; int artGenre = -1, artDrummer = -1;
-        explicit Patterns (Page& pg) : o (pg) { setTitle ("Patterns"); }
+        Button flip { "Favorites" }, rename { "Rename" }, remove { "Remove" }; PresetList stars; bool showing = false;
+        explicit Patterns (Page& pg) : o (pg)
+        {
+            setTitle ("Patterns"); addAndMakeVisible (flip); flip.size = 13.5f;
+            for (auto* c : std::initializer_list<Component*> { &stars, &rename, &remove }) addChildComponent (c);
+            stars.empty = "No favorites yet. When a groove feels right, tap the star next to Shuffle and it will be here in every project.";
+            flip.onTap = [this] { show (! showing); };
+            stars.onSelect = [this] { if (! o.p.loadFavorite (stars.chosen())) o.toast ("Couldn't open that favorite."); o.refresh(); };
+            rename.onTap = [this] { const auto from = stars.chosen(); if (from.isEmpty()) return; o.sheet.open ("RENAME THIS FAVORITE", from, {}, [this, from] (String n) { if (! o.p.favorites.rename (from, n)) o.toast ("That name is taken."); else { o.p.readFavorites(); stars.index = -1; fill (n); } }, 48); };
+            remove.onTap = [this] { const auto n = stars.chosen(); if (n.isEmpty()) return; o.p.favorites.remove (n); o.p.readFavorites(); stars.index = -1; fill ({}); o.refresh(); o.toast (n + " removed from favorites."); };
+        }
+        void fill (const String& pick) { stars.set (o.p.favorites.names(), pick); const bool any = stars.index >= 0; rename.setEnabled (any); remove.setEnabled (any); rename.repaint(); remove.repaint(); }
+        void show (bool on)
+        {
+            showing = on; flip.set (on, on ? "Back to grooves" : "Favorites"); stars.index = -1; if (on) fill ({});
+            for (auto* c : std::initializer_list<Component*> { &stars, &rename, &remove }) c->setVisible (on);
+            repaint();
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds(); flip.setBounds (r.removeFromTop (22).removeFromRight (124)); r.removeFromTop (4);
+            auto f = r.removeFromBottom (32); r.removeFromBottom (6); stars.setBounds (r); rename.setBounds (f.removeFromLeft (f.getWidth() / 2 - 3)); f.removeFromLeft (6); remove.setBounds (f);
+        }
         void update()
         {
             const auto& s = o.p.current();
+            if (showing) fill ({});
             if (s.genre != artGenre || s.drummer != artDrummer)
             {
                 artGenre = s.genre; artDrummer = s.drummer;
@@ -156,7 +185,8 @@ struct Drm3rEditor::Page : juce::Component
         {
             if (artGenre < 0) return;
             const auto& s = o.p.current(); const auto& G = genre (s.genre); const auto& D = G.drummers[(size_t) s.drummer];
-            heading (g, String (G.name).toUpperCase() + " GROOVES", getLocalBounds().toFloat().removeFromTop (22));
+            if (showing) { heading (g, "FAVORITES", getLocalBounds().toFloat().removeFromTop (22)); return; }
+            heading (g, String (G.name).toUpperCase() + " GROOVES", getLocalBounds().toFloat().removeFromTop (22).withTrimmedRight (128));
             heading (g, String (D.name).toUpperCase() + "'S OWN", cell (15).withY (cell (15).getY() - 25).withHeight (22).withWidth ((float) getWidth()));
             for (int i = 0; i < 25; ++i)
             {
@@ -184,7 +214,7 @@ struct Drm3rEditor::Page : juce::Component
         }
         void mouseUp (const juce::MouseEvent& e) override
         {
-            for (int i = 0; i < 25; ++i) if (cell (i).contains (e.position)) { o.p.edit ([i] (Slot& s) { s.pattern = i; s.shuffle = 0; }); o.refresh(); break; }
+            if (! showing) for (int i = 0; i < 25; ++i) if (cell (i).contains (e.position)) { o.p.forgetPast(); o.p.edit ([i] (Slot& s) { s.pattern = i; s.take.fill (0); }); o.refresh(); break; }
         }
     } patterns { *this };
 
@@ -205,16 +235,26 @@ struct Drm3rEditor::Page : juce::Component
             const float unit = r.getHeight() / 7.2f;            // kick and snare are taller: they are for fingers
             return { r.getX(), r.getY() + (i < 4 ? (float) i * unit : 4 * unit + (float) (i - 4) * unit * 1.6f), r.getWidth(), i < 4 ? unit : unit * 1.6f };
         }
+        // kick and snare have a lock each, hats and cymbals share one hand, toms bring the fills
+        static int partOf (int piece) { static const int part[NumPieces] = { Slot::PartKick, Slot::PartSnare, Slot::PartHands, Slot::PartHands, Slot::PartToms, Slot::PartToms }; return part[piece]; }
+        Rectangle<float> lockArea (int i) const { auto r = row (i); return { labelW - 74, r.getY(), 34, i >= 4 ? r.getHeight() * 0.5f : r.getHeight() }; }      // Reset and Clear sit below it
         bool triplet() const { return patternDef (o.p.current()).grid != 's'; }
         void setPosition (double beats)
         {
             pos = beats;
             const int b = pinned >= 0 ? pinned : (beats >= 0 ? (int) (std::fmod (beats, kCycleBars * 4.0) / 4.0) : bar);
-            if (b != bar) bar = b;
+            if (b != bar) { bar = b; repaint(); }
+        }
+        float headX() const { return labelW + (float) (std::fmod (pos, 4.0) / 4.0) * ((float) getWidth() - labelW); }
+        void moveHead (double beats)            // only the strips the line leaves and enters need drawing again
+        {
+            const double before = pos; const float x0 = headX(); setPosition (beats); if (before == pos) return;
+            if ((before < 0) != (pos < 0)) { repaint(); return; }
+            for (float x : { x0, headX() }) repaint (Rectangle<float> (x - 3, 28, 8, (float) getHeight() - 28).toNearestInt());
         }
         bool animate()
         {
-            bool any = pos >= 0;
+            bool any = false;
             for (auto& x : glow) { if (x > 0.02f) any = true; x *= 0.8f; }
             for (int v = 0; v < NumVoices; ++v)
             {
@@ -266,12 +306,18 @@ struct Drm3rEditor::Page : juce::Component
                 juce::Path sp; const auto c = ear.getCentre(); sp.addTriangle (c.x - 5, c.y - 6, c.x - 5, c.y + 6, c.x + 6, c.y);
                 g.setColour (lilac); g.fillPath (sp);
                 write (g, pieceName (piece), name, bold (15.5f), off ? dim : text);
+                {
+                    const bool locked = (s.locks >> partOf (piece)) & 1; const auto k = lockArea (i).getCentre();
+                    juce::Path shackle; shackle.addCentredArc (k.x + (locked ? 0.0f : 3.0f), k.y - 1.5f, 3.6f, 4.6f, 0, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+                    g.setColour (locked ? amber : dim); g.strokePath (shackle, juce::PathStrokeType (1.8f)); g.fillRoundedRectangle (k.x - 5.5f, k.y - 1.5f, 11, 8.5f, 2);
+                }
                 if (off) { g.setColour (dim); g.drawLine (name.getX(), name.getCentreY(), name.getX() + 46, name.getCentreY(), 1.5f); }
 
                 for (int k = 0; k < (i >= 4 ? 16 : steps); ++k)
                 {
                     const int n = i >= 4 ? 16 : steps; const float w = r.getWidth() / (float) n;
                     auto cellR = Rectangle<float> (r.getX() + w * (float) k, r.getY(), w, r.getHeight()).reduced (i >= 4 ? 1.5f : 0.75f, 0);
+                    if (! g.clipRegionIntersects (cellR.getSmallestIntegerContainer())) continue;
                     g.setColour (k % (n / 4) == 0 ? raised.brighter (0.06f) : panel.brighter (0.04f)); g.fillRoundedRectangle (cellR, i >= 4 ? 4.0f : 2.0f);
                     if (own)
                     {
@@ -290,7 +336,7 @@ struct Drm3rEditor::Page : juce::Component
                     const float stepW = r.getWidth() / 16.0f;
                     const float x = r.getX() + (float) ((it->beat - b0 + it->ms * msToBeat) / 4.0) * r.getWidth() + (stepW - bw) * 0.5f;
                     auto h = Rectangle<float> (x, r.getBottom() - 2 - (r.getHeight() - 4) * v, bw, (r.getHeight() - 4) * v);
-                    if (x < r.getX() - 2) continue;
+                    if (x < r.getX() - 2 || ! g.clipRegionIntersects (h.getSmallestIntegerContainer())) continue;
                     const Colour c2 = purple.interpolatedWith (lilac, juce::jlimit (0.0f, 1.0f, v * 1.4f - 0.5f)).withAlpha (off ? 0.2f : 0.35f + 0.65f * v);
                     g.setColour (c2);
                     if (voice == HatOpen || voice == HatHalf || voice == Ride) g.drawRoundedRectangle (h.reduced (1), 2.5f, 2.0f);
@@ -349,12 +395,13 @@ struct Drm3rEditor::Page : juce::Component
                 const int piece = pieceAt (i);
                 if (e.position.x < labelW)
                 {
-                    if (e.position.x > labelW - 44)
+                    if (lockArea (i).contains (e.position)) { const int part = partOf (piece); o.p.edit ([part] (Slot& s) { s.locks ^= (uint8_t) (1 << part); }); o.refresh(); return; }
+                    if (e.position.x > labelW - 40)
                     {
-                        static const int v[] = { 0, 1, 2, 4, 7 }; int note = -1;
-                        if (piece < PiecePerc) note = o.p.kit().notes[(size_t) v[piece]];
-                        else for (const auto& x : o.p.kit().extras) if (x.on && x.note >= 0 && note < 0) note = x.note;
-                        if (note >= 0) o.p.player.auditionNote = note;
+                        static const int v[] = { 0, 1, 2, 4, 7 }; int out = -1;
+                        if (piece < PiecePerc) out = v[piece];
+                        else for (int x = 0; x < kExtras && out < 0; ++x) if (o.p.kit().extras[(size_t) x].on && o.p.kit().extras[(size_t) x].note >= 0) out = kBasics + x;
+                        if (out >= 0) o.hearDrum (out, 100);
                     }
                     else if (i >= 4 && e.position.y > row (i).getCentreY() && (piece == PieceKick ? o.p.current().ownKick : o.p.current().ownSnare))
                     {
@@ -382,8 +429,9 @@ struct Drm3rEditor::Page : juce::Component
             box.setColour (juce::TextEditor::focusedOutlineColourId, purple); box.setColour (juce::TextEditor::highlightColourId, deep); box.setColour (juce::CaretComponent::caretColourId, purple);
             ok.onTap = [this] { save(); }; box.onReturnKey = [this] { save(); }; box.onEscapeKey = [this] { close(); };
         }
-        void open (String heading, String now, juce::StringArray chips, std::function<void (String)> then)
+        void open (String heading, String now, juce::StringArray chips, std::function<void (String)> then, int longest = 24)
         {
+            box.setInputRestrictions (longest);
             title = std::move (heading); done = std::move (then); quick.clear();
             for (const auto& c : chips) { quick.push_back (std::make_unique<Button> (c)); addAndMakeVisible (*quick.back()); quick.back()->onTap = [this, c] { box.setText (c); juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<NameSheet> (this)] { if (safe != nullptr) safe->save(); }); }; }
             box.setText (now); setVisible (true); toFront (false); resized(); repaint(); box.selectAll();
@@ -415,16 +463,17 @@ struct Drm3rEditor::Page : juce::Component
         Button nameIt { "Rename" }, plays { "What it plays" }, onOff { "On" };
         PresetList list; Button load { "Load", Button::Solid }, saveNew { "Save new" }, update { "Update" }, remove { "Delete" };
         Stepper channel { "MIDI channel out" }, base { "Slot keys start at" };
-        Choice names { "Middle C is called", { "C3", "C4" } }, mode { "Slots play", { "With the song", "While key held" } }, sw { "Live key presses switch", { "On the bar", "Instantly" } };
-        Knob lo { "Softest", 0.0f }, hi { "Loudest", 1.0f };
+        Choice names { "Middle C is called", { "C3", "C4" } }, mode { "Slots play", { "In a loop", "While key held" } }, sw { "Live key presses switch", { "On the bar", "Instantly" } };
+        Knob lo { "Softest", 0.0f }, hi { "Loudest", 1.0f }; TrimBar trim; std::vector<std::pair<int, int>> hits;     // hits still to sound: ticks to go, velocity
         static constexpr const char* builtIn[2] = { "General MIDI", "Pads from C1" };
 
         explicit KitMap (Page& pg) : o (pg)
         {
             setTitle ("Kit map");
-            for (auto* c : std::initializer_list<Component*> { &hear, &next, &learnBtn, &done, &nameIt, &plays, &onOff, &list, &load, &saveNew, &update, &remove, &channel, &base, &names, &mode, &sw, &lo, &hi }) addAndMakeVisible (c);
+            for (auto* c : std::initializer_list<Component*> { &hear, &next, &learnBtn, &done, &nameIt, &plays, &onOff, &list, &load, &saveNew, &update, &remove, &channel, &base, &names, &mode, &sw, &lo, &hi, &trim }) addAndMakeVisible (c);
             auto& pl = o.p.player;
-            hear.onTap = [this] { audition (note()); };
+            hear.onTap = [this] { hits = { { 0, 34 }, { 11, 74 }, { 22, 114 } }; };      // soft, medium, hard: what the trim is for
+            trim.onChange = [this] (int v) { const int i = sel; o.p.editKit ([i, v] (Kit& k) { if (i < kBasics) k.trims[(size_t) i] = v; else k.extras[(size_t) (i - kBasics)].trim = v; }); repaint(); };
             next.onTap = [this] { choose ((sel + 1) % (isExtra() || sel < kBasics - 1 || kitHasExtras() ? lastUsed() + 1 : kBasics)); };
             learnBtn.onTap = [this] { learn = ! learn; o.p.player.learning = learn; o.p.player.lastNoteIn = -1; learnBtn.set (learn); repaint(); };
             done.onTap = [this] { o.showMap (false); };
@@ -437,7 +486,7 @@ struct Drm3rEditor::Page : juce::Component
             load.onTap = [this]
             {
                 const auto n = list.chosen(); if (n.isEmpty()) return;
-                if (list.index < 2) { const bool pads = list.index == 1; o.p.editKit ([pads] (Kit& k) { k.notes = Kit().notes; if (pads) for (int i = 0; i < kBasics; ++i) k.notes[(size_t) i] = 36 + i; }); o.p.kitPresetName = n; }
+                if (list.index < 2) { const bool pads = list.index == 1; o.p.editKit ([pads] (Kit& k) { k.notes = Kit().notes; k.trims.fill (0); if (pads) for (int i = 0; i < kBasics; ++i) k.notes[(size_t) i] = 36 + i; }); o.p.kitPresetName = n; }
                 else if (! o.p.loadKit (n)) o.toast ("Couldn't open that kit map.");
                 refresh();
             };
@@ -462,7 +511,8 @@ struct Drm3rEditor::Page : juce::Component
         int lastUsed() const { int n = kBasics - 1; for (int i = 0; i < kExtras; ++i) if (! o.p.kit().extras[(size_t) i].name.empty()) n = kBasics + i; return n; }
         int note() const { return isExtra() ? extra().note : o.p.kit().notes[(size_t) sel]; }
         String drumName (int i) const { return i < kBasics ? String (basicName (i)) : utf (o.p.kit().extras[(size_t) (i - kBasics)].name); }
-        void audition (int n) { if (n >= 0) o.p.player.auditionNote = n; }
+        int trimNow() const { return isExtra() ? extra().trim : o.p.kit().trims[(size_t) sel]; }
+        void audition (int n) { if (n >= 0) o.p.player.auditionNote = n + 128 * finalVelocity (viewOf (o.p.kit()), sel, 100); }
         void choose (int i) { sel = i; picking = false; plays.set (false); audition (note()); refresh(); resized(); }
         void toggle (int e) { o.p.editKit ([e] (Kit& k) { auto& x = k.extras[(size_t) e]; x.on = ! x.on; }); refresh(); o.grooveView.repaint(); }
         void askName()
@@ -491,9 +541,14 @@ struct Drm3rEditor::Page : juce::Component
             lo.set ((float) (k.velMin - 1) / 126.0f); hi.set ((float) (k.velMax - 1) / 126.0f);
             for (auto* b : { &nameIt, &plays, &onOff }) b->setVisible (isExtra());
             if (isExtra()) { nameIt.set (false, extra().name.empty() ? "Name it" : "Rename"); onOff.set (extra().on, extra().on ? "On" : "Off"); }
+            trim.set (trimNow(), drumName (sel)); trim.setAlpha (isExtra() && extra().name.empty() ? 0.35f : 1.0f);
             refreshButtons(); repaint();
         }
-        void tick() { const int n = o.p.player.lastNoteIn.exchange (-1); if (n >= 0 && learn && isVisible()) assign (n); }
+        void tick()
+        {
+            for (size_t i = 0; i < hits.size();) { if (hits[i].first-- > 0) { ++i; continue; } o.hearDrum (sel, hits[i].second); hits.erase (hits.begin() + (int) i); }
+            const int n = o.p.player.lastNoteIn.exchange (-1); if (n >= 0 && learn && isVisible()) assign (n);
+        }
         void assign (int n)
         {
             const int i = sel;
@@ -513,6 +568,7 @@ struct Drm3rEditor::Page : juce::Component
             const float bh = low ? 32.0f : 40.0f;
             row (r.removeFromBottom (bh).toNearestInt(), { &hear, &next, &learnBtn }); r.removeFromBottom (6);
             if (isExtra()) { row (r.removeFromBottom (bh).toNearestInt(), { &nameIt, &plays, &onOff }); r.removeFromBottom (6); }
+            trim.setBounds (r.removeFromBottom (low ? 28.0f : 36.0f).toNearestInt()); r.removeFromBottom (6);
             pads = r;
             done.setBounds (getWidth() - 14 - 90, 8, 90, 36);
 
@@ -577,6 +633,7 @@ struct Drm3rEditor::Page : juce::Component
                 }
                 const int n = ex ? x->note : k.notes[(size_t) i];
                 write (g, n >= 0 ? noteName (n, o.p.noteNamesC3) : String ("no pad"), t.removeFromRight (n >= 0 ? 34 : 48), body (14.0f), on ? ink : (n >= 0 ? muted : amber), juce::Justification::centredRight);
+                if (const int tr = ex ? x->trim : k.trims[(size_t) i]; tr != 0) write (g, (tr > 0 ? "+" : "") + String (tr), t.removeFromRight (28), bold (12.5f), on ? ink : amber, juce::Justification::centredRight);
                 const Colour c = on ? ink : (live ? text : dim);
                 if (ex && r.getHeight() > 38) { auto up = t.removeFromTop (t.getHeight() * 0.54f); write (g, drumName (i), up.withTrimmedTop (4), bold (15.0f), c); write (g, roles()[(size_t) x->role].name, t.withTrimmedBottom (4), body (12.5f), on ? ink.withAlpha (0.75f) : (x->role ? muted : amber)); }
                 else write (g, drumName (i), t, bold (15.0f), c);
@@ -664,12 +721,197 @@ struct Drm3rEditor::Page : juce::Component
         {
             g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), 10); g.setColour (line); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 10, 1);
             write (g, "PRESETS", { 14, 6, 120, 40 }, poster (30.0f), lilac);
-            write (g, "A preset is everything: all 20 slots, the pad, your kick and snare, and the kit map.", { 126, 8, (float) getWidth() - 240, 40 }, body (16.0f), text);
+            write (g, "A preset is everything: all 20 slots, the song, your kick and snare, and the kit map.", { 126, 8, (float) getWidth() - 240, 40 }, body (16.0f), text);
         }
     } presetsView { *this };
 
+    // ============================================================ song builder
+    struct SongPage : juce::Component
+    {
+        Page& o; int sel = 0, playing = -1; double at = -1; int grabbed = -1, dropAt = -1; juce::Point<float> finger; bool moving = false;
+        Button done { "Done", Button::Solid }, earlier { "Earlier" }, later { "Later" }, copy { "Duplicate" }, remove { "Remove" }, suggest { "Suggest" }, clear { "Clear" }, undo { "Undo" }, follow { "" };
+        Choice quick { "", { "2", "4", "8", "12", "16", "32" } }, lead { "Into the next part", { "Auto", "Build", "Fill", "Ease", "Stop", "None" } }, ending { "Ending", { "None", "One hit", "Big finish" } };
+        Stepper bars { "Length" }, start { "Song starts at bar" };
+        static constexpr int quickBars[6] = { 2, 4, 8, 12, 16, 32 };
+
+        explicit SongPage (Page& pg) : o (pg)
+        {
+            setTitle ("Song");
+            for (auto* c : std::initializer_list<Component*> { &done, &earlier, &later, &copy, &remove, &suggest, &clear, &undo, &follow, &quick, &lead, &ending, &bars, &start }) addAndMakeVisible (c);
+            done.onTap = [this] { o.showSong (false); };
+            quick.onPick = [this] (int i) { setBars (quickBars[i]); }; bars.onStep = [this] (int d) { if (has()) setBars (song().sections[(size_t) sel].bars + d); };
+            lead.onPick = [this] (int i) { if (has()) change ([this, i] (Song& s) { s.sections[(size_t) sel].lead = (Lead) i; }); };
+            ending.onPick = [this] (int i) { change ([i] (Song& s) { s.ending = (Ending) i; }); };
+            start.onStep = [this] (int d) { change ([d] (Song& s) { s.startBar = juce::jlimit (1, 999, s.startBar + d); }); };
+            earlier.onTap = [this] { if (sel > 0) move (sel, sel - 1); }; later.onTap = [this] { if (sel + 1 < size()) move (sel, sel + 2); };
+            copy.onTap = [this] { if (has() && room()) { change ([this] (Song& s) { s.sections.insert (s.sections.begin() + sel + 1, s.sections[(size_t) sel]); }); ++sel; refresh(); } };
+            remove.onTap = [this] { if (has()) { change ([this] (Song& s) { s.sections.erase (s.sections.begin() + sel); }); sel = juce::jlimit (0, juce::jmax (0, size() - 1), sel); refresh(); } };
+            suggest.onTap = [this] { change ([this] (Song& s) { const int b = s.startBar; s = suggestSong (o.p.allSlots()); s.startBar = b; }); sel = 0; refresh(); };
+            clear.onTap = [this] { if (size() > 0) change ([] (Song& s) { s.sections.clear(); }); sel = 0; refresh(); };
+            undo.onTap = [this] { o.p.undoSong(); sel = juce::jlimit (0, juce::jmax (0, size() - 1), sel); refresh(); };
+            follow.onTap = [this] { o.p.player.songOn = ! o.p.player.songOn; o.p.globalsChanged(); refresh(); };
+        }
+        const Song& song() const { return o.p.song(); }
+        int size() const { return (int) song().sections.size(); }
+        bool has() const { return juce::isPositiveAndBelow (sel, size()); }
+        bool room() { if (size() < Song::kMaxSections) return true; o.toast ("That's the longest song DRM3R can hold."); return false; }
+        template <typename F> void change (F&& f) { o.p.editSong (std::forward<F> (f)); refresh(); }
+        void setBars (int n) { if (has()) change ([this, n] (Song& s) { s.sections[(size_t) sel].bars = juce::jlimit (1, Song::kMaxBars, n); }); }
+        void add (int slot)
+        {
+            if (! room()) return;
+            const int where = has() && size() > 0 && sel < size() - 1 ? sel + 1 : size();
+            change ([where, slot] (Song& s) { s.sections.insert (s.sections.begin() + where, { slot, 8, Lead::Auto }); });
+            sel = where; refresh();
+        }
+        void move (int from, int before)        // `before`: the gap it is dropped into
+        {
+            const int to = before > from ? before - 1 : before; if (to == from) { repaint(); return; }
+            change ([from, to] (Song& s) { const auto x = s.sections[(size_t) from]; s.sections.erase (s.sections.begin() + from); s.sections.insert (s.sections.begin() + to, x); });
+            sel = to; refresh();
+        }
+        double beatOf (int i) const { int b = 0; for (int k = 0; k < i && k < size(); ++k) b += song().sections[(size_t) k].bars; return b * 4.0; }
+        String length() const
+        {
+            const int n = song().bars(), secs = juce::roundToInt (n * 240.0 / o.p.hostBpm);
+            return String (n) + (n == 1 ? " bar, " : " bars, ") + String (secs / 60) + ":" + String (secs % 60).paddedLeft ('0', 2) + " at " + String (juce::roundToInt (o.p.hostBpm.load())) + " BPM";
+        }
+        void refresh()
+        {
+            const bool any = has();
+            for (auto* c : std::initializer_list<Component*> { &quick, &lead, &bars, &earlier, &later, &copy, &remove }) c->setEnabled (any);
+            for (auto* c : std::initializer_list<Component*> { &quick, &lead, &bars }) c->setAlpha (any ? 1.0f : 0.35f);
+            if (any)
+            {
+                const auto& x = song().sections[(size_t) sel]; int q = -1; for (int i = 0; i < 6; ++i) if (quickBars[i] == x.bars) q = i;
+                quick.set (q); bars.set (String (x.bars) + (x.bars == 1 ? " bar" : " bars")); lead.set ((int) x.lead);
+                const String was = lead.title; const String into = sel + 1 < size() ? "Into the next part" : "Into the ending"; lead.title = x.lead == Lead::Auto ? into + " (auto: " + leadName (resolveLead (song(), sel, o.p.allSlots())) + ")" : into; if (was != lead.title) lead.repaint();
+            }
+            earlier.setEnabled (any && sel > 0); later.setEnabled (any && sel + 1 < size()); undo.setEnabled (o.p.canUndoSong()); clear.setEnabled (size() > 0);
+            ending.set ((int) song().ending); start.set (String (song().startBar));
+            follow.set (o.p.player.songOn, o.p.player.songOn ? "Playing with your project" : "Play with my project");
+            for (auto* b : { &earlier, &later, &copy, &remove, &undo, &clear }) b->repaint();
+            repaint(); o.repaint (o.dragArea.getUnion (o.barsLabel).getUnion (o.barsPick.getBounds()));
+        }
+        static String leadName (Lead l) { static const char* const n[] = { "auto", "builds up", "fill", "eases off", "stops", "straight in" }; return n[(int) l]; }
+        void tick()
+        {
+            if (! isVisible()) return;
+            const double now = o.p.player.songPosition; int p = -1;
+            if (now >= 0) { double b = 0; for (int i = 0; i < size(); ++i) { const double e = b + song().sections[(size_t) i].bars * 4.0; if (now >= b - 1e-6 && now < e) p = i; b = e; } }
+            if (p != playing || std::abs (now - at) > 0.24)
+            {
+                const int old = playing; playing = p; at = now;
+                for (int i : { old, p }) if (juce::isPositiveAndBelow (i, size())) repaint (card (i).expanded (2).toNearestInt());
+                repaint (overview.toNearestInt());
+            }
+        }
+
+        Rectangle<float> overview, area, partHead, songHead;
+        void resized() override
+        {
+            auto r = getLocalBounds().toFloat().reduced (14, 10); r.removeFromTop (46); done.setBounds (getWidth() - 104, 8, 90, 36);
+            const bool tall = getHeight() > getWidth(), low = r.getHeight() < 440.0f;
+            auto side = (tall ? r.removeFromBottom (330.0f) : r.removeFromRight (low ? 640.0f : 300.0f)).toNearestInt();
+            if (tall) r.removeFromBottom (12); else r.removeFromRight (16);
+            overview = r.removeFromTop (low ? 24.0f : 34.0f); r.removeFromTop (8); area = r;
+
+            const bool two = tall || low; auto a = side, b = side;
+            if (two) { a = side.removeFromLeft (side.getWidth() / 2 - 9); side.removeFromLeft (18); b = side; }
+            const int h = two ? juce::jlimit (28, 36, (a.getHeight() - 24 - 34 - 5 * 6) / 5) : juce::jlimit (28, 36, (a.getHeight() - 48 - 14 - 68 - 9 * 6) / 9);
+            auto next = [h] (Rectangle<int>& c, int extra = 0) { auto x = c.removeFromTop (h + extra); c.removeFromTop (6); return x; };
+            auto split = [] (Rectangle<int> x, std::initializer_list<Button*> bs) { const int n = (int) bs.size(), w = (x.getWidth() + 6) / n; for (auto* c : bs) { c->setBounds (x.removeFromLeft (w - 6)); x.removeFromLeft (6); } };
+            partHead = a.removeFromTop (24).toFloat();
+            bars.setBounds (next (a, 17)); quick.setBounds (next (a)); lead.setBounds (next (a, 17)); split (next (a), { &earlier, &later }); split (next (a), { &copy, &remove });
+            if (! two) { b = a; b.removeFromTop (8); }
+            songHead = b.removeFromTop (24).toFloat();
+            follow.setBounds (next (b)); ending.setBounds (next (b, 17)); start.setBounds (next (b, 17)); split (next (b), { &suggest, &clear, &undo });
+        }
+        // stretched so the difference between a verse and a chorus is easy to see
+        static float energy (const Slot& s) { return juce::jlimit (0.12f, 1.0f, (s.intensity * 0.75f + s.complexity * 0.25f - 0.32f) / 0.52f); }
+        int columns() const { return juce::jmax (2, (int) (area.getWidth() / 146.0f)); }
+        Rectangle<float> card (int i) const
+        {
+            const int c = columns(), rows = (size() + c) / c; const float w = area.getWidth() / (float) c, h = juce::jlimit (30.0f, 88.0f, area.getHeight() / (float) juce::jmax (1, rows));
+            return Rectangle<float> (area.getX() + (float) (i % c) * w, area.getY() + (float) (i / c) * h, w, h).reduced (3);
+        }
+        int cardAt (juce::Point<float> q) const { for (int i = 0; i < size(); ++i) if (card (i).expanded (3).contains (q)) return i; return -1; }
+        void drawCard (Graphics& g, int i, Rectangle<float> r, bool lifted)
+        {
+            const auto& x = song().sections[(size_t) i]; const auto& s = o.p.slot (x.slot); const bool on = i == sel;
+            g.setColour (on ? deep : raised); g.fillRoundedRectangle (r, 7);
+            if (i == playing)
+            {
+                juce::Graphics::ScopedSaveState ss (g); juce::Path clip; clip.addRoundedRectangle (r, 7); g.reduceClipRegion (clip);
+                g.setColour (purple.withAlpha (0.45f)); g.fillRect (r.withWidth (r.getWidth() * (float) juce::jlimit (0.0, 1.0, (at - beatOf (i)) / (x.bars * 4.0))));
+            }
+            // how much energy this part has, as a bar down the side
+            const float e = energy (s); auto meter = r.reduced (6, 7).withWidth (4);
+            g.setColour (line); g.fillRoundedRectangle (meter, 2); g.setColour (purple.interpolatedWith (lilac, e)); g.fillRoundedRectangle (meter.withTop (meter.getBottom() - meter.getHeight() * e), 2);
+            if (on || lifted) { g.setColour (lifted ? amber : purple); g.drawRoundedRectangle (r.reduced (0.75f), 7, 1.8f); }
+            auto t = r.reduced (17, 5).withTrimmedRight (-10); const String len = String (x.bars) + (x.bars == 1 ? " bar" : " bars");
+            if (r.getHeight() < 46) { write (g, String (x.bars), t.removeFromRight (24), body (13.0f), muted, juce::Justification::centredRight); write (g, utf (s.name), t, bold (14.0f), text); return; }
+            const bool three = r.getHeight() > 66; const float h = t.getHeight() / (three ? 3.0f : 2.0f);
+            write (g, utf (s.name), t.removeFromTop (h), bold (15.0f), text);
+            write (g, len + ", from " + String (song().startBar + (int) (beatOf (i) / 4.0)), t.removeFromTop (h), body (13.0f), muted);
+            if (three) write (g, leadName (resolveLead (song(), i, o.p.allSlots())), t, body (13.0f), lilac.withAlpha (0.8f));
+        }
+        void paint (Graphics& g) override
+        {
+            g.setColour (panel); g.fillRoundedRectangle (getLocalBounds().toFloat(), 10); g.setColour (line); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 10, 1);
+            write (g, "SONG", { 14, 6, 80, 40 }, poster (30.0f), lilac);
+            write (g, size() == 0 ? String ("Tap a slot above to add it, or let Suggest build a typical song.") : length() + ".  Tap a slot above to add it. Drag parts to reorder.", { 88, 8, (float) getWidth() - 204, 40 }, body (16.0f), text);
+            heading (g, has() ? utf (o.p.slot (song().sections[(size_t) sel].slot).name).toUpperCase() : String ("NO PART SELECTED"), partHead); heading (g, "WHOLE SONG", songHead);
+
+            g.setColour (ink); g.fillRoundedRectangle (overview, 6);
+            const double all = song().bars() * 4.0;
+            if (all > 0)
+            {
+                for (int i = 0; i < size(); ++i)        // the shape of the song: width is time, height is energy
+                {
+                    const auto& x = song().sections[(size_t) i]; const auto& s = o.p.slot (x.slot); const float e = energy (s);
+                    auto b = Rectangle<float> (overview.getX() + overview.getWidth() * (float) (beatOf (i) / all), overview.getY(), overview.getWidth() * (float) (x.bars * 4.0 / all), overview.getHeight()).reduced (1, 3);
+                    g.setColour (i == sel ? purple : purple.withAlpha (0.42f)); g.fillRoundedRectangle (b.withTop (b.getBottom() - b.getHeight() * e), 2.5f);
+                }
+                if (at >= 0) { g.setColour (text); g.fillRect (overview.getX() + overview.getWidth() * (float) (at / all), overview.getY(), 2.0f, overview.getHeight()); }
+            }
+            for (int i = 0; i < size(); ++i) { if (moving && i == grabbed) { g.setColour (line); g.drawRoundedRectangle (card (i).reduced (1), 7, 1); } else drawCard (g, i, card (i), false); }
+            if (! moving && size() < Song::kMaxSections) { auto r = card (size()); g.setColour (line); g.drawRoundedRectangle (r.reduced (1), 7, 1.2f); write (g, "+  tap a slot", r, body (13.5f), dim, juce::Justification::centred); }
+            if (moving)
+            {
+                if (dropAt >= 0) { const auto r = card (dropAt); g.setColour (amber); g.fillRoundedRectangle (r.getX() - 5, r.getY(), 4, r.getHeight(), 2); }
+                drawCard (g, grabbed, card (grabbed).withCentre (finger), true);
+            }
+        }
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            moving = false; grabbed = cardAt (e.position);
+            if (grabbed >= 0) { sel = grabbed; refresh(); }
+            else if (overview.contains (e.position) && size() > 0)
+            {
+                const double beat = (e.position.x - overview.getX()) / overview.getWidth() * song().bars() * 4.0;
+                for (int i = 0; i < size(); ++i) if (beat >= beatOf (i)) sel = i;
+                refresh(); jump();
+            }
+        }
+        void jump() { o.p.player.previewSeek = beatOf (sel); }          // only does something while Preview runs
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (grabbed < 0 || (! moving && e.getDistanceFromDragStart() < 12)) return;
+            moving = true; finger = e.position; float best = 1.0e9f;
+            for (int i = 0; i <= size(); ++i) { const auto r = card (i); const float d = std::abs (r.getX() - finger.x) + 3.0f * std::abs (r.getCentreY() - finger.y); if (d < best) { best = d; dropAt = i; } }
+            repaint();
+        }
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            const bool was = moving; moving = false;
+            if (was && dropAt >= 0) move (grabbed, dropAt); else if (grabbed >= 0) jump();
+            grabbed = dropAt = -1;
+        }
+    } songPage { *this };
+
     // ============================================================ the rest
-    Button power { "" }, play { "Preview" }, fillNow { "Fill" }, mapBtn { "Kit map" }, setupBtn { "Presets" };
+    Button power { "" }, play { "Preview" }, fillNow { "Fill" }, mapBtn { "Kit map" }, setupBtn { "Presets" }, songBtn { "Song" }; StarButton star;
     Button nameBtn { "" }, copyBtn { "Copy" }, pasteBtn { "Paste" }, everywhere { "Use in every slot" };
     Button shuffle { "Shuffle", Button::Solid }, back { "Back" };
     Pad pad;
@@ -681,22 +923,32 @@ struct Drm3rEditor::Page : juce::Component
 
     explicit Page (Drm3rProcessor& proc) : p (proc)
     {
-        for (auto* c : std::initializer_list<Component*> { &slots, &genres, &drummers, &patterns, &grooveView, &power, &play, &fillNow, &mapBtn, &setupBtn, &nameBtn, &copyBtn, &pasteBtn, &everywhere, &shuffle, &back,
+        for (auto* c : std::initializer_list<Component*> { &slots, &genres, &drummers, &patterns, &grooveView, &power, &play, &fillNow, &mapBtn, &setupBtn, &songBtn, &star, &nameBtn, &copyBtn, &pasteBtn, &everywhere, &shuffle, &back,
                   &pad, &swing, &feel, &human, &dyn, &ghosts, &hats, &fillSize, &fillBusy, &every, &startAt, &hand, &time, &grid, &crash, &barsPick, &drag }) addAndMakeVisible (c);
-        addChildComponent (kitMap); addChildComponent (presetsView); addChildComponent (sheet);
+        addChildComponent (kitMap); addChildComponent (presetsView); addChildComponent (songPage); addChildComponent (sheet);
         nameBtn.size = 18.0f; nameBtn.hint = "Rename"; everywhere.size = 13.5f;
 
         power.onTap = [this] { p.setPower (! p.power()); refresh(); };
-        play.onTap = [this] { p.player.preview = ! p.player.preview; };
+        play.onTap = [this]
+        {
+            if (! p.player.preview)
+            {
+                p.player.previewSong = songPage.isVisible() || p.player.songOn;
+                p.player.previewFrom = songPage.isVisible() ? songPage.beatOf (songPage.sel) : 0.0;
+            }
+            p.player.preview = ! p.player.preview;
+        };
+        songBtn.onTap = [this] { showSong (! songPage.isVisible()); };
         fillNow.onTap = [this] { p.player.requestFill = true; };
         mapBtn.onTap = [this] { showMap (! kitMap.isVisible()); }; setupBtn.onTap = [this] { showSetups (! presetsView.isVisible()); };
         nameBtn.onTap = [this] { startRename(); };
         copyBtn.onTap = [this] { clipboard = p.current(); hasClip = true; pasteBtn.setEnabled (true); pasteBtn.repaint(); };
-        pasteBtn.onTap = [this] { if (hasClip) { p.edit ([this] (Slot& s) { const auto n = s.name; s = clipboard; s.name = n; }); refresh(); } };
+        pasteBtn.onTap = [this] { if (hasClip) { p.forgetPast(); p.edit ([this] (Slot& s) { const auto n = s.name; s = clipboard; s.name = n; }); refresh(); } };
         pasteBtn.setEnabled (false);
-        everywhere.onTap = [this] { const int g = p.current().genre, d = p.current().drummer; for (int i = 0; i < kNumSlots; ++i) if (p.slot (i).genre != g || p.slot (i).drummer != d) p.editSlot (i, [g, d] (Slot& s) { s.genre = g; s.drummer = d; s.shuffle = 0; }); refresh(); };
-        shuffle.onTap = [this] { p.edit ([] (Slot& s) { ++s.shuffle; }); refresh(); };
-        back.onTap = [this] { p.edit ([] (Slot& s) { s.shuffle = juce::jmax (0, s.shuffle - 1); }); refresh(); };
+        everywhere.onTap = [this] { const int g = p.current().genre, d = p.current().drummer; for (int i = 0; i < kNumSlots; ++i) if (p.slot (i).genre != g || p.slot (i).drummer != d) p.editSlot (i, [g, d] (Slot& s) { s.genre = g; s.drummer = d; s.take.fill (0); }); refresh(); };
+        shuffle.onTap = [this] { if (! p.shuffle()) toast (p.current().locks == 15 ? "Everything is locked. Unlock a part to shuffle it." : "Nothing left to shuffle in the unlocked parts."); refresh(); };
+        back.onTap = [this] { p.goBack(); refresh(); };
+        star.onTap = [this] { toast (p.toggleStar()); refresh(); };
         pad.onChange = [this] (float x, float y) { p.edit ([x, y] (Slot& s) { s.complexity = x; s.intensity = y; }); grooveView.repaint(); };
 
         auto bind = [this] (Knob& k, float Slot::* m) { k.onChange = [this, m] (float v) { p.edit ([m, v] (Slot& s) { s.*m = v; }); grooveView.repaint(); }; };
@@ -711,21 +963,37 @@ struct Drm3rEditor::Page : juce::Component
         crash.onPick = [this] (int i) { p.edit ([i] (Slot& s) { s.crash = i == 1; }); refresh(); };
         barsPick.onPick = [this] (int i) { p.dragBars = 1 << i; p.globalsChanged(); repaint(); };
         drag.setTitle ("Drag MIDI to track");
-        drag.makeFile = [this] { return p.writeMidi (p.selectedSlot(), p.dragBars); };
+        drag.makeFile = [this] { return ! songPage.isVisible() ? p.writeMidi (p.selectedSlot(), p.dragBars) : (songPage.size() > 0 ? p.writeSong() : juce::File()); };
         drag.onActive = [this] (bool d) { dragging = d; repaint (dragArea); };
         refresh();
     }
 
+    ~Page() override { p.player.learning = false; }         // never leave the slot keys switched off behind a closed screen
+
+    void hearDrum (int output, int vel)
+    {
+        const auto& k = p.kit(); const int note = output < kBasics ? k.notes[(size_t) output] : k.extras[(size_t) (output - kBasics)].note;
+        if (note >= 0) p.player.auditionNote = note + 128 * finalVelocity (viewOf (k), output, vel);
+    }
+
     void showMap (bool on)
     {
-        if (on) showSetups (false);
+        if (on) { showSetups (false); showSong (false); }
         else if (kitMap.learn) kitMap.learnBtn.onTap();
         kitMap.setVisible (on); mapBtn.set (on); kitMap.refresh(); if (on) { kitMap.resized(); kitMap.toFront (false); }
     }
     void showSetups (bool on)
     {
-        if (on) showMap (false);
+        if (on) { showMap (false); showSong (false); }
         presetsView.setVisible (on); setupBtn.set (on); if (on) { presetsView.refresh(); presetsView.toFront (false); }
+    }
+    void showSong (bool on)
+    {
+        if (on == songPage.isVisible()) return;
+        if (on) { showMap (false); showSetups (false); }
+        songPage.setVisible (on); songBtn.set (on); barsPick.setVisible (! on);
+        if (on) { songPage.sel = juce::jmax (0, songPage.size() - 1); songPage.refresh(); songPage.toFront (false); }
+        repaint();
     }
     void startRename()
     {
@@ -747,7 +1015,7 @@ struct Drm3rEditor::Page : juce::Component
         const bool on = p.power();
         power.set (on, on ? "Drummer on" : "Drummer off"); fillNow.setEnabled (on); play.setEnabled (on); fillNow.repaint(); play.repaint();
         nameBtn.set (false, noteName (p.player.baseNote + p.selectedSlot(), p.noteNamesC3) + "   " + utf (s.name));
-        shuffle.set (false, s.shuffle > 0 ? "Shuffle " + String (s.shuffle) : "Shuffle"); back.setEnabled (s.shuffle > 0); back.repaint();
+        shuffle.set (false, s.locks != 0 ? "Shuffle the rest" : "Shuffle"); shuffle.size = s.locks != 0 ? 13.5f : 15.0f; shuffle.repaint(); back.setEnabled (p.canGoBack()); back.repaint(); star.set (p.isStarred());
         pad.set (s.complexity, s.intensity);
         swing.set (s.swing); feel.set (s.feel); human.set (s.humanize); dyn.set (s.dynamics); ghosts.set (s.ghosts); hats.set (s.hats); fillSize.set (s.fillIntensity); fillBusy.set (s.fillComplexity);
         every.set (s.fillEvery == 0 ? 0 : (s.fillEvery <= 2 ? 1 : (s.fillEvery <= 4 ? 2 : (s.fillEvery <= 8 ? 3 : 4)))); startAt.set (s.fillStart); hand.set ((int) s.hands); time.set ((int) s.time); grid.set (s.swing8 ? 0 : 1); crash.set (s.crash ? 1 : 0);
@@ -758,6 +1026,8 @@ struct Drm3rEditor::Page : juce::Component
         for (auto* c : std::initializer_list<Component*> { &genres, &drummers, &patterns, &grooveView, &slots, &pad }) c->setAlpha (on ? 1.0f : 0.45f);
         if (kitMap.isVisible()) kitMap.refresh();
         if (presetsView.isVisible()) presetsView.refresh();
+        if (songPage.isVisible()) songPage.refresh();
+        songBtn.set (songPage.isVisible(), p.player.songOn ? "Song on" : "Song");
         repaint();
     }
 
@@ -765,15 +1035,20 @@ struct Drm3rEditor::Page : juce::Component
     {
         auto& pl = p.player;
         const int playing = pl.playingSlot, queued = pl.queuedSlot; const double pos = pl.position;
-        if (playing != slots.playing || queued != slots.queued || (playing >= 0 && std::abs (pos - slots.pos) > 0.12)) { slots.playing = playing; slots.queued = queued; slots.pos = pos; slots.repaint(); }
+        if (playing != slots.playing || queued != slots.queued || (playing >= 0 && std::abs (pos - slots.pos) > 0.12))
+        {
+            const bool all = playing != slots.playing || queued != slots.queued; slots.playing = playing; slots.queued = queued; slots.pos = pos;
+            if (all) slots.repaint(); else slots.repaint (slots.cell (playing).getSmallestIntegerContainer());
+        }
         const bool here = playing == p.selectedSlot();
-        const double before = grooveView.pos; grooveView.setPosition (here ? pos : -1.0);
-        if (grooveView.animate() || before != grooveView.pos) grooveView.repaint();
+        grooveView.moveHead (here ? pos : -1.0);
+        if (grooveView.animate()) grooveView.repaint (0, 28, (int) grooveView.labelW, grooveView.getHeight() - 28);
         play.set (pl.preview, pl.preview ? "Stop" : "Preview");
         play.setAlpha (p.hostPlaying ? 0.4f : 1.0f);
         if (p.power() != power.on) refresh();
         if (messageTicks > 0 && --messageTicks == 0) repaint();
         kitMap.tick();
+        songPage.tick();
     }
 
     void paint (Graphics& g) override
@@ -784,8 +1059,10 @@ struct Drm3rEditor::Page : juce::Component
         for (int i = 0; i < 6; ++i) { g.setColour (ink.withAlpha (0.55f)); g.fillEllipse (d.getX() + 14 + (float) (i % 2) * 8, d.getCentreY() - 10 + (float) (i / 2) * 8, 4, 4); }
         auto t = d.withTrimmedLeft (40).withTrimmedRight (12);
         if (d.getWidth() > 330) write (g, "tap to share", t.removeFromRight (78), body (13.5f), ink.withAlpha (0.75f), juce::Justification::centredRight);
-        write (g, "Drag " + utf (p.current().name) + " to a track", t, bold (17.0f), ink);
-        write (g, p.dragBars == 1 ? "bar" : "bars", barsLabel.toFloat(), body (13.5f), muted);
+        const bool whole = songPage.isVisible();
+        write (g, whole ? (songPage.size() > 0 ? String ("Drag the whole song to a track") : String ("Add a slot to start your song")) : "Drag " + utf (p.current().name) + " to a track", t, bold (17.0f), ink);
+        if (whole) write (g, String (p.song().bars()) + " bars", barsPick.getBounds().toFloat(), bold (16.0f), lilac, juce::Justification::centredLeft);
+        else write (g, p.dragBars == 1 ? "bar" : "bars", barsLabel.toFloat(), body (13.5f), muted);
     }
     void paintOverChildren (Graphics& g) override
     {
@@ -813,19 +1090,19 @@ struct Drm3rEditor::Page : juce::Component
         logoArea = r.removeFromLeft (112); r.removeFromLeft (6);
         auto buttons = r;
         if (shape == Portrait) { r = r.removeFromTop (44); buttons = getLocalBounds().reduced (12, 8).withTrimmedTop (50).withHeight (40); logoArea.setHeight (44); }
-        else buttons = r.removeFromRight (shape == Strip ? 620 : 470);
+        else buttons = r.removeFromRight (shape == Strip ? 700 : 566);
         if (shape != Portrait) r.removeFromRight (12);
-        barsLabel = r.removeFromRight (30); r.removeFromRight (5); barsPick.setBounds (r.removeFromRight (176).reduced (0, 4)); r.removeFromRight (8);
+        barsLabel = r.removeFromRight (30); r.removeFromRight (5); barsPick.setBounds (r.removeFromRight (shape == Landscape ? 150 : 176).reduced (0, 4)); r.removeFromRight (8);
         dragArea = r; drag.setBounds (r);
 
-        const int gap = 6, w = buttons.getWidth() - 4 * gap; const int parts[] = { 27, 18, 12, 25, 18 };
-        Button* b[] = { &power, &play, &fillNow, &setupBtn, &mapBtn };
-        for (int i = 0; i < 5; ++i) { b[i]->setBounds (buttons.removeFromLeft (i == 4 ? buttons.getWidth() : w * parts[i] / 100).reduced (0, 3)); buttons.removeFromLeft (gap); }
+        const int gap = 6, w = buttons.getWidth() - 5 * gap; const int parts[] = { 24, 15, 10, 14, 21, 16 };
+        Button* b[] = { &power, &play, &fillNow, &songBtn, &setupBtn, &mapBtn };
+        for (int i = 0; i < 6; ++i) { b[i]->setBounds (buttons.removeFromLeft (i == 5 ? buttons.getWidth() : w * parts[i] / 100).reduced (0, 3)); buttons.removeFromLeft (gap); }
     }
     void slotTools (Rectangle<int> r)
     {
-        auto right = r.removeFromRight (juce::jmin (220, r.getWidth() * 42 / 100));
-        back.setBounds (right.removeFromLeft (60)); right.removeFromLeft (6); shuffle.setBounds (right);
+        auto right = r.removeFromRight (juce::jmin (236, r.getWidth() * 45 / 100));
+        star.setBounds (right.removeFromLeft (38)); right.removeFromLeft (6); back.setBounds (right.removeFromLeft (56)); right.removeFromLeft (6); shuffle.setBounds (right);
         r.removeFromRight (12);
         pasteBtn.setBounds (r.removeFromRight (60)); r.removeFromRight (6); copyBtn.setBounds (r.removeFromRight (60)); r.removeFromRight (6);
         nameBtn.setBounds (r);
@@ -843,12 +1120,12 @@ struct Drm3rEditor::Page : juce::Component
         auto r = getLocalBounds().reduced (12, 8);
         header (r.removeFromTop (shape == Portrait ? 90 : 44)); r.removeFromTop (6);
         sheet.setBounds (getLocalBounds());
-        grooveView.labelW = shape == Strip ? 122.0f : 142.0f;
+        grooveView.labelW = shape == Strip ? 138.0f : 148.0f;
 
         if (shape == Landscape)
         {
             slots.columns = 10; slots.setBounds (r.removeFromTop (82)); r.removeFromTop (8);
-            kitMap.setBounds (r); presetsView.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r); songPage.setBounds (r);
             auto left = r.removeFromLeft (268); r.removeFromLeft (14);
             genres.setBounds (left.removeFromTop (juce::jlimit (220, 300, left.getHeight() * 41 / 100))); left.removeFromTop (8); drummers.setBounds (left);
             macroArea = r.removeFromRight (316); r.removeFromRight (14); auto m = macroArea.reduced (12, 10);
@@ -860,7 +1137,7 @@ struct Drm3rEditor::Page : juce::Component
         else if (shape == Portrait)
         {
             slots.columns = 10; slots.setBounds (r.removeFromTop (84)); r.removeFromTop (8);
-            kitMap.setBounds (r); presetsView.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r); songPage.setBounds (r);
             const int free = r.getHeight();
             auto a = r.removeFromTop (free * 20 / 100); genres.setBounds (a.removeFromLeft (a.getWidth() * 46 / 100)); a.removeFromLeft (14); drummers.setBounds (a); r.removeFromTop (8);
             slotTools (r.removeFromTop (36)); r.removeFromTop (8);
@@ -871,7 +1148,7 @@ struct Drm3rEditor::Page : juce::Component
         else
         {
             slots.columns = 20; slots.setBounds (r.removeFromTop (46)); r.removeFromTop (6);
-            kitMap.setBounds (r); presetsView.setBounds (r);
+            kitMap.setBounds (r); presetsView.setBounds (r); songPage.setBounds (r);
             genres.setBounds (r.removeFromLeft (206)); r.removeFromLeft (10); drummers.setBounds (r.removeFromLeft (206)); r.removeFromLeft (12);
             macroArea = r.removeFromRight (530); r.removeFromRight (12); auto m = macroArea.reduced (12, 8);
             choices (m.removeFromRight (232)); m.removeFromRight (10); pad.setBounds (m.removeFromTop (m.getHeight() / 2 - 14)); m.removeFromTop (4); knobs (m);

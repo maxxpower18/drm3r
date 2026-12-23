@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 
 namespace drm
@@ -228,9 +230,9 @@ void takeSnare (Lanes& L, char code)
     }
 }
 
-uint32_t seedFor (const Slot& s)
+uint32_t seedFor (const Slot& s, int take)
 {
-    return mix (mix (mix (0xD3A3Eu, (uint32_t) s.genre * 31u + (uint32_t) s.drummer), (uint32_t) s.pattern), (uint32_t) s.shuffle);
+    return mix (mix (mix (0xD3A3Eu, (uint32_t) s.genre * 31u + (uint32_t) s.drummer), (uint32_t) s.pattern), (uint32_t) take);
 }
 
 Lanes written (int g, int d, int pattern)
@@ -262,6 +264,26 @@ Lanes written (int g, int d, int pattern)
     return earlier.back();
 }
 
+// Every groove of one drummer, worked out once and shared by all copies of the plugin.
+const std::array<Lanes, 25>& book (int g, int d)
+{
+    static std::array<std::unique_ptr<const std::array<Lanes, 25>>, kNumGenres * 3> books;
+    static std::mutex lock;
+    const std::lock_guard<std::mutex> l (lock);
+    auto& b = books[(size_t) (g * 3 + d)];
+    if (b == nullptr)
+    {
+        auto fresh = std::make_unique<std::array<Lanes, 25>>();
+        for (int p = 0; p < 25; ++p) (*fresh)[(size_t) p] = written (g, d, p);
+        b = std::move (fresh);
+    }
+    return *b;
+}
+
+// Shuffles from version 1.2 on are numbered from here and dig deeper into the hands and toms.
+// Lower numbers keep playing exactly what they did in saved projects.
+constexpr int kDeepShuffles = 1000;
+
 // ---------------------------------------------------------------- reshuffle
 std::string barOf (const std::string& lane, const Lanes& L, int b)
 {
@@ -284,7 +306,7 @@ void mutateKick (std::string& bar, const std::string& snare, Rng& r)
         bar[(size_t) movable[(size_t) r.below ((int) movable.size())]] = '.';
 }
 
-Lanes shuffled (const Slot& s, const Lanes& base)
+Lanes shuffled (const Slot& s, const Lanes& base, int take)
 {
     const int n = base.perBar;
     const int density = std::max (1, count (base.k) / base.bars);
@@ -293,7 +315,7 @@ Lanes shuffled (const Slot& s, const Lanes& base)
 
     for (int attempt = 0; attempt < 24; ++attempt)
     {
-        Rng r (mix (seedFor (s), 977u + (uint32_t) attempt));
+        Rng r (mix (seedFor (s, take), 977u + (uint32_t) attempt));
         Lanes L = base;
         L.bars = std::max (2, base.bars);
         const int total = n * L.bars;
@@ -301,18 +323,18 @@ Lanes shuffled (const Slot& s, const Lanes& base)
         L.t = tile (base.t, total); L.p = tile (base.p, total);
 
         // borrow a kick phrase from somewhere else in this drummer's own book
-        std::vector<Lanes> donors;
+        std::vector<const Lanes*> donors;
         for (int p = 0; p < 25; ++p)
         {
             if (p == s.pattern) continue;
-            Lanes o = written (s.genre, s.drummer, p);
+            const Lanes& o = book (s.genre, s.drummer)[(size_t) p];
             const int d = count (o.k) / o.bars;
             if (o.perBar == n && d * 2 >= density && d <= density * 2)
-                donors.push_back (std::move (o));
+                donors.push_back (&o);
         }
 
         const bool borrow = ! donors.empty() && r.f() < 0.6f;
-        const Lanes* donor = donors.empty() ? nullptr : &donors[(size_t) r.below ((int) donors.size())];
+        const Lanes* donor = donors.empty() ? nullptr : donors[(size_t) r.below ((int) donors.size())];
         for (int b = 0; b < L.bars; ++b)
         {
             std::string kick = borrow && (b % 2 == 0 || r.f() < 0.5f) ? barOf (donor->k, *donor, b) : barOf (L.k, L, b);
@@ -354,6 +376,19 @@ Lanes shuffled (const Slot& s, const Lanes& base)
                 static const char* const hats[] = { "H.h.", "hihi", "h.hhh.hh", "h.h.h.hh", "Hh.hHhh.", "h.O.", "h.h.h.O." };
                 L.c = tile (hats[r.below (7)], total);
             }
+        }
+        if (take >= kDeepShuffles)
+        {
+            // borrow the leading hand, or a whole tom part, from a relative in this drummer's book
+            auto borrowLane = [&] (std::string Lanes::* lane, std::string Lanes::* other)
+            {
+                std::vector<const Lanes*> from;
+                for (const auto& o : book (s.genre, s.drummer))
+                    if (o.perBar == n && ! blank (o.*lane) && blank (o.*other) == blank (base.*other) && tile (o.*lane, total) != tile (base.*lane, total)) from.push_back (&o);
+                if (! from.empty()) L.*lane = tile (from[(size_t) r.below ((int) from.size())]->*lane, total);
+            };
+            if (! blank (base.c) && r.f() < 0.45f) borrowLane (&Lanes::c, &Lanes::t);
+            if (! blank (base.t) && r.f() < 0.60f) borrowLane (&Lanes::t, &Lanes::c);
         }
 
         // occasionally an extra snare to answer the second bar
@@ -515,10 +550,13 @@ float gaussOf (uint32_t h) { Rng r (h); return r.gauss(); }
 class Playing
 {
 public:
-    Playing (const Slot& slot, double tempo) : s (slot), D (genre (slot.genre).drummers[(size_t) slot.drummer]),
-        L (groove (slot)), seed (seedFor (slot)), who (mix (0xBEA7u, (uint32_t) slot.genre * 31u + (uint32_t) slot.drummer)),
-        machine (D.machine), bpm (tempo > 20 ? tempo : 120.0)
+    // occasion: the second chorus is the same groove, played again by a human
+    Playing (const Slot& slot, double tempo, int occasion = 0) : s (slot), D (genre (slot.genre).drummers[(size_t) slot.drummer]),
+        L (groove (slot)), who (mix (0xBEA7u, (uint32_t) slot.genre * 31u + (uint32_t) slot.drummer)),
+        machine (D.machine), bpm (tempo > 20 ? tempo : 120.0), fillPower (slot.fillIntensity)
     {
+        for (int i = 0; i < Slot::NumParts; ++i) { part[i] = seedFor (slot, slot.take[(size_t) i]); live[i] = occasion > 0 ? mix (part[i], 7000u + (uint32_t) occasion) : part[i]; }
+        for (int i = 0; i < 8; ++i) layFlow (i);
         n = L.perBar;
         noHand = blank (L.c) && blank (L.t);
         noSnare = blank (L.s);
@@ -651,7 +689,7 @@ public:
             }
             if (h.fill)
             {
-                v *= lerp (0.80f, 1.02f, s.fillIntensity) + (0.05f + 0.13f * s.fillIntensity) * (h.fillPos - 0.35f);
+                v *= lerp (0.80f, 1.02f, fillPower) + (0.05f + 0.13f * fillPower) * (h.fillPos - 0.35f);
                 if (! h.accent && ! h.tap && limb == 1)                         // sticking: strong hand on the beat, weak hand between
                     v *= onBeat ? 1.05f : (on8 ? 0.99f : 0.91f);
             }
@@ -659,13 +697,15 @@ public:
             v *= 1.0f + (arc[b % 8] - 1.0f) * (machine ? 0.4f : 1.3f);
             if (leadsIntoFill && h.beat > 1.9) v *= 1.0f + 0.03f * (float) (h.beat - 1.9);
 
+            if (swellFrom != 0.0f || swellTo != 0.0f) v *= 1.0f + lerp (swellFrom, swellTo, (float) (h.beat * 0.25));
+
             // This drummer's signature: the same small lean on the same step, bar after bar ...
             v *= 1.0f + settle * 0.035f * D.velVar * gaussOf (mix (mix (who, 81u + (uint32_t) limb), (uint32_t) step));
             // ... energy that swells and relaxes over bars, and no two strokes quite alike.
-            const uint32_t stroke = mix (mix (mix (seed, 0x57u + (uint32_t) h.voice), (uint32_t) (b * 96 + step)), h.ownMs ? 7u + (uint32_t) -h.ms : 0u);
+            const uint32_t stroke = mix (mix (mix (liveFor (piece), 0x57u + (uint32_t) h.voice), (uint32_t) (b * 96 + step)), h.ownMs ? 7u + (uint32_t) -h.ms : 0u);
             const float gv = gaussOf (stroke), gt = gaussOf (mix (stroke, 991u));
             const float spread = h.tap ? 0.11f : (h.accent ? 0.022f : 0.042f);
-            v *= 1.0f + hum * D.velVar * (spread * gv + 0.026f * flow (11, now) + 0.020f * flow (12u + (uint32_t) limb, now));
+            v *= 1.0f + hum * D.velVar * (spread * gv + 0.026f * flow (4, now) + 0.020f * flow (5 + limb, now));
 
             // Dynamics knob: distance between the quiet and the loud notes
             const float pivot = 0.66f;
@@ -691,7 +731,7 @@ public:
             ms += (seat * std::min (1.0f, 0.4f + hum * 0.6f) + push * limbShare) * tempoScale;
             // One body, one clock: the whole kit leans together and wanders slowly back.
             // Each limb only strays a little from the others.
-            ms += loose * (1.00f * flow (1, now) + 0.26f * flow (2u + (uint32_t) limb, now)
+            ms += loose * (1.00f * flow (0, now) + 0.26f * flow (1 + limb, now)
                            + 0.30f * gaussOf (mix (mix (who, 91u + (uint32_t) limb), (uint32_t) step))
                            + 0.30f * gt * (h.accent ? 0.7f : 1.0f));
             if (h.tap && ! h.ownMs) ms += 1.8f * settle * tempoScale;           // ghosts drag a hair
@@ -707,24 +747,49 @@ public:
 
     const DrummerDef& drummer() const { return D; }
     int steps() const { return n; }
-    uint32_t theSeed() const { return seed; }
+    uint32_t fillSeed() const { return live[Slot::PartToms]; }
+
+    float swellFrom = 0, swellTo = 0;           // a rise or fall across the bar, used between song sections
 
 private:
     // Slow wandering with equal energy at every time scale from one beat to eight bars, the way
     // real players drift. It closes on itself after 16 bars, so loops have no seam.
-    float flow (uint32_t id, double beat) const
+    // The random points are laid down once per performance; reading them back is cheap.
+    static constexpr int kFlowPoints = 64 + 32 + 16 + 8 + 4 + 2;
+    std::array<std::array<float, kFlowPoints>, 8> flows;
+    void layFlow (int which)
     {
-        float sum = 0, power = 0;
+        static const uint32_t ids[8] = { 1, 2, 3, 4, 11, 12, 13, 14 };
+        static const int owner[8] = { Slot::PartKick, Slot::PartKick, Slot::PartSnare, Slot::PartHands, Slot::PartKick, Slot::PartKick, Slot::PartSnare, Slot::PartHands };
+        auto& f = flows[(size_t) which]; size_t at = 0;
+        for (int period = 1; period <= 32; period *= 2)
+            for (int c = 0; c < 64 / period; ++c)
+                f[at++] = gaussOf (mix (mix (mix (live[owner[which]], ids[which] * 131u), (uint32_t) period), (uint32_t) c));
+    }
+    float flow (int which, double beat) const
+    {
+        const auto& f = flows[(size_t) which];
+        float sum = 0, power = 0; int base = 0;
         for (int period = 1; period <= 32; period *= 2)
         {
             const int cells = 64 / period;
             const double at = beat / period; const int i = (int) std::floor (at);
             float x = (float) (at - i); x = x * x * (3.0f - 2.0f * x);
-            auto g = [&] (int c) { return gaussOf (mix (mix (mix (seed, id * 131u), (uint32_t) period), (uint32_t) (((c % cells) + cells) % cells))); };
             const float w = period == 1 ? 0.6f : 1.0f;
-            sum += w * lerp (g (i), g (i + 1), x); power += w * w * 0.74f;
+            sum += w * lerp (f[(size_t) (base + (i & (cells - 1)))], f[(size_t) (base + ((i + 1) & (cells - 1)))], x); power += w * w * 0.74f;
+            base += cells;
         }
         return sum / std::sqrt (power);
+    }
+    uint32_t liveFor (int piece) const
+    {
+        switch (piece)
+        {
+            case PieceKick: return live[Slot::PartKick];
+            case PieceSnare: return live[Slot::PartSnare];
+            case PieceHats: case PieceCymbals: return live[Slot::PartHands];
+            default: return live[Slot::PartToms];
+        }
     }
 
     enum Place { Beat, Off8, OffA, OffE };
@@ -795,7 +860,7 @@ private:
         {
             const auto at = (size_t) i;
             const Place w = place (i);
-            auto gone = [&] (int which, float from, float range) { return a > from + range * dice (seed, which, i); };
+            auto gone = [&] (int which, float from, float range) { return a > from + range * dice (part[which - 11], which, i); };
 
             if (k[at] != '.')
             {
@@ -834,11 +899,11 @@ private:
     }
 
     // Adds the `want` best notes for this drummer, so every bit of movement on the pad adds something.
-    template <typename Weight, typename Free, typename Put> void addBest (int want, uint32_t tag, Weight&& weight, Free&& isFree, Put&& put) const
+    template <typename Weight, typename Free, typename Put> void addBest (int want, uint32_t from, uint32_t tag, Weight&& weight, Free&& isFree, Put&& put) const
     {
         std::vector<std::pair<float, int>> spots;
         for (int i = 1; i < n; ++i)
-            if (const float w = weight (i); w > 0.0f) spots.push_back ({ -w * (0.55f + 0.45f * dice (seed, tag, i)), i });
+            if (const float w = weight (i); w > 0.0f) spots.push_back ({ -w * (0.55f + 0.45f * dice (from, tag, i)), i });
         std::sort (spots.begin(), spots.end());
         for (const auto& x : spots)
         {
@@ -855,17 +920,17 @@ private:
         auto whole = [&] (float x) { return (int) std::floor (x + 0.35f); };
 
         if (! dense)
-            addBest (whole (a * (1.4f + 3.4f * D.busy)) + (answer && a > 0.35f ? 1 : 0), answer ? 22u : 21u,
+            addBest (whole (a * (1.4f + 3.4f * D.busy)) + (answer && a > 0.35f ? 1 : 0), part[Slot::PartKick], answer ? 22u : 21u,
                      [&] (int i) { return spotWeight (D.kickSpots, i); }, [&] (int i) { return freeForKick (k, sn, i); },
                      [&] (int i) { k[(size_t) i] = spotWeight (D.kickSpots, i) > 0.55f ? 'x' : 'o'; });
         else if (count (k) < n)                     // double bass: fill in the gaps until it rolls
         {
-            addBest (whole (a * (float) (n - count (k))), 23, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.8f; },
+            addBest (whole (a * (float) (n - count (k))), part[Slot::PartKick], 23, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.8f; },
                      [&] (int i) { return k[(size_t) i] == '.'; }, [&] (int i) { k[(size_t) i] = 'x'; });
         }
 
         if (! blank (sn) && ! dense && (! machine || D.ghosty > 0.1f))
-            addBest (whole (a * (1.0f + 4.0f * D.ghosty)), 24,
+            addBest (whole (a * (1.0f + 4.0f * D.ghosty)), part[Slot::PartSnare], 24,
                      [&] (int i) { const float w = spotWeight (D.ghostSpots, i); return w > 0 ? w : (place (i) >= OffA ? 0.08f : 0.0f); },
                      [&] (int i) { return sn[(size_t) i] == '.' && t[(size_t) i] == '.' && ! has ("CEn", c[(size_t) i]); }, [&] (int i) { sn[(size_t) i] = 'g'; });
         if (dense)                                  // blasts and rolls: extra snares push into the next bar
@@ -886,23 +951,23 @@ private:
             for (int i = 0; i < n; ++i) if (c[(size_t) i] != '.') { if (place (i) == Beat) ++beats; else if (place (i) == Off8) ++offs; }
             const float room = D.accent == AccLilt ? 8.0f : (hats ? 4.5f : 2.5f);
             if (beats < 4)                          // washes on 1 and 3 become steady quarters
-                addBest (whole (a * 2.4f), 25, [&] (int i) { return place (i) == Beat ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
+                addBest (whole (a * 2.4f), part[Slot::PartHands], 25, [&] (int i) { return place (i) == Beat ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
                          [&] (int i) { c[(size_t) i] = has ("cno", lead) ? 'r' : on; });
             if (offs < 4)                           // then 8ths
-                addBest (whole (a * (float) (4 - offs) * 1.1f), 26, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
+                addBest (whole (a * (float) (4 - offs) * 1.1f), part[Slot::PartHands], 26, [&] (int i) { return place (i) == Off8 ? 1.0f : 0.0f; }, [&] (int i) { return c[(size_t) i] == '.'; },
                          [&] (int i) { c[(size_t) i] = on; });
             if (hats || ride)                       // then taps in between
-                addBest (whole ((a - (offs < 4 ? 0.5f : 0.12f)) * room), 27, [&] (int i) { return place (i) == OffA ? 1.0f : (place (i) == OffE ? 0.75f : 0.0f); },
+                addBest (whole ((a - (offs < 4 ? 0.5f : 0.12f)) * room), part[Slot::PartHands], 27, [&] (int i) { return place (i) == OffA ? 1.0f : (place (i) == OffE ? 0.75f : 0.0f); },
                          [&] (int i) { return c[(size_t) i] == '.' && ! has ("oO", c[(size_t) (i - 1)]); }, [&] (int i) { c[(size_t) i] = tap; });
             if (hats && n == 16)
                 for (int i = 2; i < 16; i += 4)
-                    if (has ("hH", c[(size_t) i]) && dice (seed, 28, i, b % 4) < a * D.openy * 0.38f) c[(size_t) i] = 'O';
+                    if (has ("hH", c[(size_t) i]) && dice (part[Slot::PartHands], 28, i, b % 4) < a * D.openy * 0.38f) c[(size_t) i] = 'O';
             if (ride)
-                for (int i = 0; i < n; i += q) if (has ("rR", c[(size_t) i]) && dice (seed, 29, i) < a * 0.8f) c[(size_t) i] = 'b';
+                for (int i = 0; i < n; i += q) if (has ("rR", c[(size_t) i]) && dice (part[Slot::PartHands], 29, i) < a * 0.8f) c[(size_t) i] = 'b';
         }
         if (! blank (t))
-            addBest (whole (a * 3.5f), 30, [&] (int i) { return place (i) >= OffA ? 0.8f : (place (i) == Off8 ? 1.0f : 0.0f); },
-                     [&] (int i) { return t[(size_t) i] == '.' && sn[(size_t) i] == '.'; }, [&] (int i) { t[(size_t) i] = dice (seed, 32, i) < 0.6f ? 'w' : 'v'; });
+            addBest (whole (a * 3.5f), part[Slot::PartToms], 30, [&] (int i) { return place (i) >= OffA ? 0.8f : (place (i) == Off8 ? 1.0f : 0.0f); },
+                     [&] (int i) { return t[(size_t) i] == '.' && sn[(size_t) i] == '.'; }, [&] (int i) { t[(size_t) i] = dice (part[Slot::PartToms], 32, i) < 0.6f ? 'w' : 'v'; });
     }
 
     // ---- nobody plays the same bar sixteen times: state it, nudge it, state it, turn it around
@@ -910,35 +975,48 @@ private:
     {
         const float amount = std::min (1.0f, s.humanize * 2.0f) * (machine ? 0.45f : 1.0f) * lerp (0.50f, 1.0f, s.complexity);
         if (amount <= 0.01f || fillBar) return;
-        const float roll = dice (seed, 41, b), pick = dice (seed, 42, b);
         const bool ghosts = ! blank (sn) && D.ghosty > 0.08f && s.ghosts > 0.1f;
         const int last8 = n == 16 ? 14 : n - n / 12, last16 = n - 1;
 
-        auto addKick = [&] { addBest (1, 43u + (uint32_t) b, [&] (int i) { return spotWeight (D.kickSpots, i); }, [&] (int i) { return ! dense && freeForKick (k, sn, i); }, [&] (int i) { k[(size_t) i] = 'o'; }); };
-        auto addGhost = [&] { if (ghosts) addBest (1, 63u + (uint32_t) b, [&] (int i) { return spotWeight (D.ghostSpots, i); }, [&] (int i) { return sn[(size_t) i] == '.'; }, [&] (int i) { sn[(size_t) i] = 'g'; }); };
-        auto dropKick = [&] { for (int i = n - 1; i > 0 && ! dense; --i) if (k[(size_t) i] != '.' && place (i) != Beat && count (k) > 2) { k[(size_t) i] = '.'; break; } };
-        auto openAt = [&] (int i) { if (has ("hHiI", c[(size_t) i])) c[(size_t) i] = 'O'; else if (has ("rR", c[(size_t) i])) c[(size_t) i] = 'b'; };
-
-        switch (b % 4)
+        // Each part looks at the same decision through its own seed and only makes its own move.
+        // Unlocked, the seeds agree and exactly one part moves; locked parts repeat what they did.
+        const std::string kick0 = k, snare0 = sn, hand0 = c;
+        for (const int mover : { (int) Slot::PartKick, (int) Slot::PartSnare, (int) Slot::PartHands })
         {
-            case 0:
-                if (b % 8 == 4 && roll < 0.45f * amount) { if (pick < 0.5f + 0.4f * D.ghosty) addGhost(); else addKick(); }
-                break;
-            case 1:
-                if (roll < 0.78f * amount) { if (pick < 0.35f + 0.4f * D.busy) addKick(); else if (ghosts && pick < 0.85f) addGhost(); else openAt (n == 16 ? 6 + 4 * (int) (pick * 20.0f) % 8 : n / 2 - 1); }
-                break;
-            case 2:
-                if (roll < 0.55f * amount) { if (pick < 0.40f) dropKick(); else if (pick < 0.40f + 0.35f * D.openy) openAt (n == 16 ? 10 : n - 1); else addGhost(); }
-                break;
-            default:                                // the turn
-                if (roll < 0.95f * amount)
-                {
-                    if (dense) { if (sn[(size_t) last8] == '.') sn[(size_t) last8] = 'x'; else c[(size_t) (n / 2)] = c[(size_t) (n / 2)] == '.' ? 'c' : 'C'; }
-                    else if (pick < 0.40f && freeForKick (k, sn, last8)) { k[(size_t) last8] = 'x'; if (D.busy > 0.6f && pick < 0.15f && n == 16 && freeForKick (k, sn, 11)) k[11] = 'o'; }
-                    else if (pick < 0.40f + 0.35f * D.openy) openAt (last8);
-                    else if (ghosts) { if (sn[(size_t) last16] == '.') sn[(size_t) last16] = 'm'; if (n == 16 && sn[13] == '.' && D.ghosty > 0.5f) sn[13] = 'g'; }
-                    else if (! blank (sn) && sn[(size_t) last8] == '.') sn[(size_t) last8] = 'm';
-                }
+            const uint32_t from = live[mover];
+            const bool feet = mover == Slot::PartKick, left = mover == Slot::PartSnare, right = mover == Slot::PartHands;
+            const float roll = dice (from, 41, b), pick = dice (from, 42, b);
+
+            auto addKick = [&] { if (feet) addBest (1, from, 43u + (uint32_t) b, [&] (int i) { return spotWeight (D.kickSpots, i); }, [&] (int i) { return ! dense && freeForKick (k, sn, i); }, [&] (int i) { k[(size_t) i] = 'o'; }); };
+            auto addGhost = [&] { if (left && ghosts) addBest (1, from, 63u + (uint32_t) b, [&] (int i) { return spotWeight (D.ghostSpots, i); }, [&] (int i) { return sn[(size_t) i] == '.'; }, [&] (int i) { sn[(size_t) i] = 'g'; }); };
+            auto dropKick = [&] { for (int i = n - 1; feet && i > 0 && ! dense; --i) if (k[(size_t) i] != '.' && place (i) != Beat && count (k) > 2) { k[(size_t) i] = '.'; break; } };
+            auto openAt = [&] (int i) { if (! right) return; if (has ("hHiI", c[(size_t) i])) c[(size_t) i] = 'O'; else if (has ("rR", c[(size_t) i])) c[(size_t) i] = 'b'; };
+
+            switch (b % 4)
+            {
+                case 0:
+                    if (b % 8 == 4 && roll < 0.45f * amount) { if (pick < 0.5f + 0.4f * D.ghosty) addGhost(); else addKick(); }
+                    break;
+                case 1:
+                    if (roll < 0.78f * amount) { if (pick < 0.35f + 0.4f * D.busy) addKick(); else if (ghosts && pick < 0.85f) addGhost(); else openAt (n == 16 ? 6 + 4 * (int) (pick * 20.0f) % 8 : n / 2 - 1); }
+                    break;
+                case 2:
+                    if (roll < 0.55f * amount) { if (pick < 0.40f) dropKick(); else if (pick < 0.40f + 0.35f * D.openy) openAt (n == 16 ? 10 : n - 1); else addGhost(); }
+                    break;
+                default:                                // the turn
+                    if (roll < 0.95f * amount)
+                    {
+                        if (dense)
+                        {
+                            if (snare0[(size_t) last8] == '.') { if (left) sn[(size_t) last8] = 'x'; }
+                            else if (right) c[(size_t) (n / 2)] = hand0[(size_t) (n / 2)] == '.' ? 'c' : 'C';
+                        }
+                        else if (pick < 0.40f && freeForKick (kick0, snare0, last8)) { if (feet) { k[(size_t) last8] = 'x'; if (D.busy > 0.6f && pick < 0.15f && n == 16 && freeForKick (k, sn, 11)) k[11] = 'o'; } }
+                        else if (pick < 0.40f + 0.35f * D.openy) openAt (last8);
+                        else if (ghosts) { if (left) { if (sn[(size_t) last16] == '.') sn[(size_t) last16] = 'm'; if (n == 16 && sn[13] == '.' && D.ghosty > 0.5f) sn[13] = 'g'; } }
+                        else if (left && ! blank (sn) && sn[(size_t) last8] == '.') sn[(size_t) last8] = 'm';
+                    }
+            }
         }
     }
 
@@ -948,14 +1026,14 @@ private:
         for (int i = 0; i < n; ++i)
         {
             auto& ch = sn[(size_t) i];
-            if (ch == 'g' && g < 0.5f && dice (seed, 45, i) > g * 2.0f - 0.02f) ch = '.';
+            if (ch == 'g' && g < 0.5f && dice (part[Slot::PartSnare], 45, i) > g * 2.0f - 0.02f) ch = '.';
             // nobody plays every ghost note every time
-            else if (ch == 'g' && ! machine && g < 0.9f && dice (seed, 46, i, b) < 0.16f * std::min (1.0f, s.humanize * 2.0f)) ch = '.';
+            else if (ch == 'g' && ! machine && g < 0.9f && dice (live[Slot::PartSnare], 46, i, b) < 0.16f * std::min (1.0f, s.humanize * 2.0f)) ch = '.';
         }
         if (g > 0.5f && ! blank (sn))
             for (int i = 1; i < n; ++i)
                 if (sn[(size_t) i] == '.' && ! has ("CEn", c[(size_t) i])
-                    && dice (seed, 47, i, b % 2) < (g - 0.5f) * 1.7f * (spotWeight (D.ghostSpots, i) + 0.11f) * (0.35f + D.ghosty))
+                    && dice (part[Slot::PartSnare], 47, i, b % 2) < (g - 0.5f) * 1.7f * (spotWeight (D.ghostSpots, i) + 0.11f) * (0.35f + D.ghosty))
                     sn[(size_t) i] = 'g';
         if (g <= 0.02f)
             std::replace (sn.begin(), sn.end(), 'g', '.');
@@ -970,7 +1048,7 @@ private:
             for (int i = 0; i < n; ++i)
             {
                 auto& ch = c[(size_t) i];
-                const float late = 0.18f * dice (seed, 48, i);      // steps open up one after another
+                const float late = 0.18f * dice (part[Slot::PartHands], 48, i);      // steps open up one after another
                 if (ch == 'i' && a > 0.35f + late) ch = 'h';
                 if (ch == 'H' && a > 0.10f + late) ch = 'L';
                 else if (ch == 'h' && a > 0.40f + late) ch = 'l';
@@ -984,7 +1062,7 @@ private:
             for (int i = 0; i < n; ++i)
             {
                 auto& ch = c[(size_t) i];
-                const float late = 0.18f * dice (seed, 48, i);
+                const float late = 0.18f * dice (part[Slot::PartHands], 48, i);
                 if (ch == 'l' && a > 0.12f + late) ch = 'h';
                 if (ch == 'L' && a > 0.12f + late) ch = 'H';
                 if (ch == 'o' && a > 0.34f + late) ch = a > 0.62f + late ? 'h' : 'l';
@@ -1004,7 +1082,7 @@ private:
             for (int i = 0; i < n; ++i)
             {
                 auto& ch = c[(size_t) i];
-                const float late = 0.15f * dice (seed, 49, i);
+                const float late = 0.15f * dice (part[Slot::PartHands], 49, i);
                 if (ch == 'L' && a > 0.05f + late) ch = 'H';
                 if (ch == 'l' && a > 0.10f + late) ch = 'h';
                 if (s.hands == Hands::Auto || s.hands == Hands::Hat)
@@ -1027,7 +1105,7 @@ private:
             for (int i = 0; i < n; ++i)
             {
                 auto& ch = c[(size_t) i];
-                const float late = 0.15f * dice (seed, 49, i);
+                const float late = 0.15f * dice (part[Slot::PartHands], 49, i);
                 if (ch == 'H' && a > 0.12f + late) ch = 'L';
                 else if (ch == 'h' && ! sixteenths && a > 0.42f + late) ch = 'l';
                 else if (ch == 'r' && place (i) == Beat && a > 0.35f + late) ch = 'b';
@@ -1121,9 +1199,12 @@ private:
     const Slot& s;
     const DrummerDef& D;
     Lanes L;
-    uint32_t seed, who;
+    uint32_t part[Slot::NumParts] {}, live[Slot::NumParts] {}, who;     // part: what is played, live: how, this time
     bool machine;
     double bpm;
+public:
+    float fillPower;                            // how hard fills are played
+private:
     int n = 16;
     bool noHand = false, noSnare = false;
     float tempoScale = 1.0f;
@@ -1210,8 +1291,45 @@ Lanes parse (const PatternDef& d)
 
 Lanes groove (const Slot& s)
 {
-    const Lanes base = written (s.genre, s.drummer, s.pattern);
-    return s.shuffle <= 0 ? base : shuffled (s, base);
+    // turning a knob asks for the same groove over and over
+    struct Last { std::array<int, 7> key {}; Lanes lanes; bool valid = false; };
+    static thread_local Last last;
+    const std::array<int, 7> key { s.genre, s.drummer, s.pattern, s.take[0], s.take[1], s.take[2], s.take[3] };
+    if (last.valid && last.key == key) return last.lanes;
+
+    const Lanes& base = book (s.genre, s.drummer)[(size_t) s.pattern];
+    Lanes out = base;
+    if (s.shuffled())
+    {
+        std::array<Lanes, Slot::NumParts> from;
+        for (size_t i = 0; i < from.size(); ++i)
+        {
+            size_t same = 0; while (same < i && s.take[same] != s.take[i]) ++same;
+            from[i] = same < i ? from[same] : (s.take[i] <= 0 ? base : shuffled (s, base, s.take[i]));
+            out.bars = std::max (out.bars, from[i].bars);
+        }
+        const int total = out.bars * out.perBar;
+        out.k = tile (from[Slot::PartKick].k, total); out.s = tile (from[Slot::PartSnare].s, total); out.c = tile (from[Slot::PartHands].c, total);
+        out.t = tile (from[Slot::PartToms].t, total); out.p = tile (from[Slot::PartToms].p, total);
+    }
+    last = { key, out, true };
+    return out;
+}
+
+bool reshuffle (Slot& s)
+{
+    const Lanes before = groove (s);
+    int next = kDeepShuffles;
+    for (int t : s.take) next = std::max (next, t);
+    for (int tries = 0; tries < 60; ++tries)
+    {
+        ++next;
+        Slot q = s;
+        for (int i = 0; i < Slot::NumParts; ++i) if (((s.locks >> i) & 1) == 0) q.take[(size_t) i] = next;
+        if (q.take == s.take) return false;
+        if (! groove (q).sameNotesAs (before)) { s.take = q.take; return true; }
+    }
+    return false;
 }
 
 std::vector<uint8_t> grooveToSteps (const Slot& s, bool snare, int seqBars)
@@ -1229,37 +1347,163 @@ std::vector<uint8_t> grooveToSteps (const Slot& s, bool snare, int seqBars)
     return out;
 }
 
-Performance perform (const Slot& in, int bars, double bpm)
+namespace
+{
+// Where a run of bars sits in a song
+struct Spot { int occasion = 0; Lead lead = Lead::Auto; bool inSong = false, crashIn = true; float nextLoud = 0.62f; bool finale = false; };
+
+Performance performPart (const Slot& in, int bars, double bpm, const Spot& at)
 {
     const Slot s = withPad (in);
     Performance p;
     p.lengthBeats = bars * 4.0;
-    Playing player (s, bpm);
+    Playing player (s, bpm, at.occasion);
     const FillDef* lastFill = nullptr;
 
-    auto fillAt = [&] (int b) { return s.fillEvery > 0 && (b + 1) % s.fillEvery == 0; };
+    auto fillAt = [&] (int b)
+    {
+        if (at.inSong && b == bars - 1) return at.lead != Lead::Stop && at.lead != Lead::Straight;
+        if (at.inSong && b == bars - 2) return false;           // leave room for the hand-over
+        return s.fillEvery > 0 && (b + 1) % s.fillEvery == 0;
+    };
     for (int b = 0; b < bars; ++b)
     {
+        const bool handOver = at.inSong && b == bars - 1;
         FillPlan plan;
+        player.fillPower = s.fillIntensity; player.swellFrom = player.swellTo = 0;
         if (fillAt (b))
         {
             const bool big = (b + 1) % 8 == 0 || s.fillEvery >= 8;
-            const float roll = dice (player.theSeed(), 51, b);
-            plan.beats = s.fillStart > 0 ? 5 - s.fillStart
-                                         : (big ? (roll < 0.25f + 0.6f * s.fillIntensity * s.fillComplexity * 1.6f ? 4 : 2)
-                                                : (roll < 0.25f + 0.5f * s.fillIntensity ? 2 : 1));
-            plan.def = chooseFill (s, player.drummer(), player.steps(), plan.beats, mix (player.theSeed(), 61u + (uint32_t) b), lastFill);
+            const float roll = dice (player.fillSeed(), 51, b);
+            Slot how = s;
+            if (handOver && at.lead == Lead::Build)
+            {
+                plan.beats = bars == 1 ? 2 : (at.finale || bars >= 8 || roll < 0.5f ? 4 : 2);
+                how.fillComplexity = clamp01 (s.fillComplexity + 0.18f);
+                player.fillPower = std::max (s.fillIntensity, std::max (0.72f, at.nextLoud));
+            }
+            else if (handOver && at.lead == Lead::PullBack)
+            {
+                plan.beats = 1;
+                how.fillComplexity = std::min (s.fillComplexity, 0.22f);
+                player.fillPower = std::min (s.fillIntensity, 0.15f);
+            }
+            else
+                plan.beats = s.fillStart > 0 ? 5 - s.fillStart
+                                             : (big ? (roll < 0.25f + 0.6f * s.fillIntensity * s.fillComplexity * 1.6f ? 4 : 2)
+                                                    : (roll < 0.25f + 0.5f * s.fillIntensity ? 2 : 1));
+            plan.def = chooseFill (how, player.drummer(), player.steps(), plan.beats, mix (player.fillSeed(), 61u + (uint32_t) b), lastFill);
             lastFill = plan.def;
             if (plan.def == nullptr) plan.beats = 0;
         }
+        // lean into a bigger section over two bars, ease off into a quieter one
+        if (at.inSong && at.lead == Lead::Build)
+        {
+            if (handOver) { player.swellFrom = bars > 2 ? 0.05f : 0.0f; player.swellTo = 0.10f; }
+            else if (b == bars - 2 && bars > 2) player.swellTo = 0.05f;
+        }
+        else if (handOver && at.lead == Lead::PullBack) { player.swellFrom = -0.03f; player.swellTo = -0.26f; }
+
         const bool afterFill = b > 0 && fillAt (b - 1);
-        const bool crash = s.crash && (b == 0 || afterFill || (s.fillEvery == 0 && b % 8 == 0));
+        const bool crash = s.crash && ((b == 0 && at.crashIn) || afterFill || (s.fillEvery == 0 && b > 0 && b % 8 == 0));
         std::vector<Hit> hits;
         player.bar (b, plan, crash, hits);
+        if (handOver && at.lead == Lead::Stop)          // everybody stops, the next section lands in the gap
+            hits.erase (std::remove_if (hits.begin(), hits.end(), [] (const Hit& h) { return h.beat > 2.01; }), hits.end());
         player.play (b, hits, plan.def != nullptr, p.notes);
     }
     finish (p);
     return p;
+}
+
+float energy (const Slot& s) { return s.intensity * 0.75f + s.complexity * 0.25f; }
+} // namespace
+
+Performance perform (const Slot& in, int bars, double bpm) { return performPart (in, bars, bpm, {}); }
+
+Lead resolveLead (const Song& song, int i, const std::array<Slot, kNumSlots>& slots)
+{
+    const auto& now = song.sections[(size_t) i];
+    if (now.lead != Lead::Auto) return now.lead;
+    const Slot& a = slots[(size_t) now.slot];
+    const bool last = i + 1 >= (int) song.sections.size();
+    if (last) return song.ending == Ending::Big ? Lead::Build : (song.ending == Ending::Hit && a.fillEvery > 0 ? Lead::Fill : Lead::Straight);
+    if (a.fillEvery == 0) return Lead::Straight;                // you switched this slot's fills off
+    const float lift = energy (slots[(size_t) song.sections[(size_t) (i + 1)].slot]) - energy (a);
+    return lift > 0.045f ? Lead::Build : (lift < -0.045f ? Lead::PullBack : Lead::Fill);
+}
+
+Performance performSong (const Song& song, const std::array<Slot, kNumSlots>& slots, double bpm, std::vector<SectionMark>* marks)
+{
+    Performance out;
+    std::array<int, kNumSlots> heard {};
+    double at = 0;
+    Lead before = Lead::Build;
+    for (int i = 0; i < (int) song.sections.size(); ++i)
+    {
+        const auto& sec = song.sections[(size_t) i];
+        const Slot& s = slots[(size_t) sec.slot];
+        const bool last = i + 1 >= (int) song.sections.size();
+        Spot spot;
+        spot.inSong = true;
+        spot.occasion = heard[(size_t) sec.slot]++;
+        spot.lead = resolveLead (song, i, slots);
+        spot.crashIn = before != Lead::PullBack || s.intensity > 0.58f;     // a quiet verse doesn't start with a crash
+        spot.nextLoud = last ? 0.85f : slots[(size_t) song.sections[(size_t) (i + 1)].slot].intensity;
+        spot.finale = last && song.ending == Ending::Big;
+        const auto part = performPart (s, sec.bars, bpm, spot);
+        if (marks != nullptr) marks->push_back ({ at, sec.slot });
+        for (auto n : part.notes) { n.beat += at; out.notes.push_back (n); }
+        at += part.lengthBeats;
+        before = spot.lead;
+    }
+    if (! song.sections.empty() && song.ending != Ending::None)
+    {
+        const Slot& s = slots[(size_t) song.sections.back().slot];
+        const int v = (int) lerp (70.0f, 122.0f, clamp01 (s.intensity * 1.25f));
+        auto hit = [&] (int voice, int vel, float ms)
+        {
+            if (((s.mutes >> pieceOf (voice)) & 1) == 0) out.notes.push_back ({ at, ms, (uint8_t) voice, (uint8_t) std::max (1, std::min (127, vel)), kSilent });
+        };
+        hit (Kick, v - 2, 0.0f); hit (Crash1, v, 1.5f);
+        if (song.ending == Ending::Big) hit (TomFloor, v - 8, 3.0f);
+        if (marks != nullptr) marks->push_back ({ at, song.sections.back().slot });
+        at += 4.0;
+    }
+    out.lengthBeats = at;
+    std::stable_sort (out.notes.begin(), out.notes.end(), [] (const Note& a, const Note& b) { return a.beat < b.beat; });
+    return out;
+}
+
+Song suggestSong (const std::array<Slot, kNumSlots>& slots)
+{
+    auto lower = [] (std::string n) { for (auto& c : n) if (c >= 'A' && c <= 'Z') c = (char) (c + 32); return n; };
+    auto all = [&] (std::initializer_list<const char*> words, std::initializer_list<const char*> notThese = {})
+    {
+        std::vector<int> f;
+        for (int i = 0; i < kNumSlots; ++i)
+        {
+            const auto n = lower (slots[(size_t) i].name);
+            bool yes = false; for (auto* w : words) yes = yes || n.find (w) != std::string::npos;
+            for (auto* w : notThese) if (n.find (w) != std::string::npos) yes = false;
+            if (yes) f.push_back (i);
+        }
+        return f;
+    };
+    const auto intro = all ({ "intro" }), verse = all ({ "verse" }), pre = all ({ "pre-", "pre c", "prec", "build", "lift" }), chorus = all ({ "chorus", "hook", "drop" }, { "pre", "post", "last", "final" }),
+               bridge = all ({ "bridge", "breakdown", "middle", "solo" }), final = all ({ "last", "final" }), outro = all ({ "outro", "ending" });
+    Song song;
+    auto add = [&] (const std::vector<int>& from, size_t which, int bars) { if (! from.empty()) song.sections.push_back ({ from[std::min (which, from.size() - 1)], bars, Lead::Auto }); };
+    if (verse.empty() || chorus.empty())            // names give nothing away: take the first slots in order
+    {
+        static const int form[][2] = { { 0, 4 }, { 1, 16 }, { 2, 8 }, { 1, 16 }, { 2, 8 }, { 3, 8 }, { 2, 16 } };
+        for (const auto& f : form) song.sections.push_back ({ f[0], f[1], Lead::Auto });
+        return song;
+    }
+    add (intro, 0, 4); add (verse, 0, 16); add (pre, 0, 4); add (chorus, 0, 8);
+    add (verse, 1, 16); add (pre, 0, 4); add (chorus, 1, 8);
+    add (bridge, 0, 8); add (final.empty() ? chorus : final, final.empty() ? 1 : 0, 16); add (outro, 0, 4);
+    return song;
 }
 
 Performance performFills (const Slot& in, double bpm)
@@ -1273,7 +1517,7 @@ Performance performFills (const Slot& in, double bpm)
     {
         FillPlan plan;
         plan.beats = 4;
-        plan.def = chooseFill (s, player.drummer(), player.steps(), 4, mix (player.theSeed(), 161u + (uint32_t) b), last);
+        plan.def = chooseFill (s, player.drummer(), player.steps(), 4, mix (player.fillSeed(), 161u + (uint32_t) b), last);
         last = plan.def;
         std::vector<Hit> hits;
         player.bar (b, plan, false, hits);

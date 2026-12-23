@@ -53,7 +53,7 @@ struct Button : juce::Component
         }
         else write (g, label, r.reduced (4, 0), bold (size), (lit ? ink : text).withMultipliedAlpha (a), juce::Justification::centred);
     }
-    void mouseDown (const juce::MouseEvent&) override { down = true; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override { down = isEnabled(); repaint(); }
     void mouseUp (const juce::MouseEvent& e) override { down = false; repaint(); if (isEnabled() && getLocalBounds().expanded (12).contains (e.getPosition()) && onTap) onTap(); }
     bool down = false;
 };
@@ -71,15 +71,17 @@ struct Choice : juce::Component
         auto r = strip();
         g.setColour (raised); g.fillRoundedRectangle (r, 6.0f);
         const float w = r.getWidth() / (float) items.size();
+        const float letters = w < 46.0f ? 13.0f : 14.0f;
         for (int i = 0; i < items.size(); ++i)
         {
             auto c = r.withWidth (w).translated (w * (float) i, 0);
             if (i == index) { g.setColour (purple); g.fillRoundedRectangle (c.reduced (2.0f), 5.0f); }
-            write (g, items[i], c, bold (14.0f), i == index ? ink : text, juce::Justification::centred);
+            write (g, items[i], c, bold (letters), i == index ? ink : text, juce::Justification::centred);
         }
     }
     void mouseDown (const juce::MouseEvent& e) override
     {
+        if (! isEnabled()) return;
         auto r = strip();
         const int i = juce::jlimit (0, items.size() - 1, (int) ((e.position.x - r.getX()) / r.getWidth() * (float) items.size()));
         if (e.position.y >= r.getY() - 4 && i != index) { index = i; repaint(); if (onPick) onPick (i); }
@@ -203,7 +205,46 @@ struct Stepper : juce::Component
         write (g, "+", r.withLeft (r.getRight() - 40), bold (22.0f), lilac, juce::Justification::centred);
         write (g, shown, r.reduced (40, 0), bold (15.0f), text, juce::Justification::centred);
     }
-    void mouseDown (const juce::MouseEvent& e) override { if (onStep) { if (e.x < 48) onStep (-1); else if (e.x > getWidth() - 48) onStep (1); } }
+    void mouseDown (const juce::MouseEvent& e) override { if (onStep && isEnabled()) { if (e.x < 48) onStep (-1); else if (e.x > getWidth() - 48) onStep (1); } }
+};
+
+// ---------------------------------------------------------------- star, lit when the groove is a favorite
+struct StarButton : Button
+{
+    StarButton() : Button ("Star") {}
+    void paint (Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (0.75f);
+        g.setColour (raised.brighter (down ? 0.25f : 0.0f)); g.fillRoundedRectangle (r, 6); g.setColour (on ? amber : line); g.drawRoundedRectangle (r, 6, 1);
+        juce::Path p; p.addStar (r.getCentre(), 5, 4.6f, 10.5f, 0.0f);
+        g.setColour (on ? amber : muted); if (on) g.fillPath (p); else g.strokePath (p, juce::PathStrokeType (1.6f));
+    }
+};
+
+// ---------------------------------------------------------------- loudness trim: a line with a centre
+struct TrimBar : juce::Component
+{
+    int value = 0, range = 10; String label; std::function<void (int)> onChange;
+    TrimBar() { setTitle ("Loudness"); }
+    void set (int v, const String& l) { if (v != value || l != label) { value = v; label = l; repaint(); } }
+    Rectangle<float> track() const { return getLocalBounds().toFloat().withTrimmedLeft (96).withTrimmedRight (46); }
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat(); g.setColour (raised); g.fillRoundedRectangle (r, 6);
+        write (g, "Loudness", r.withWidth (88).withTrimmedLeft (12), body (14.5f), muted);
+        const auto t = track(); const float y = t.getCentreY(), mid = t.getCentreX(), x = mid + t.getWidth() * 0.5f * (float) value / (float) range;
+        g.setColour (line); g.fillRoundedRectangle (t.withSizeKeepingCentre (t.getWidth(), 5), 2.5f); g.setColour (muted); g.fillRect (mid - 0.75f, y - 7, 1.5f, 14.0f);
+        g.setColour (purple); g.fillRoundedRectangle (juce::jmin (x, mid), y - 2.5f, std::abs (x - mid), 5, 2.5f);
+        g.setColour (text); g.fillEllipse (Rectangle<float> (18, 18).withCentre ({ x, y }));
+        write (g, value > 0 ? "+" + String (value) : String (value), r.withLeft (r.getRight() - 40), bold (15.0f), text, juce::Justification::centred);
+    }
+    void mouseDown (const juce::MouseEvent& e) override { mouseDrag (e); }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        const auto t = track(); const int v = juce::jlimit (-range, range, juce::roundToInt ((e.position.x - t.getCentreX()) / (t.getWidth() * 0.5f) * (float) range));
+        if (v != value) { value = v; repaint(); if (onChange) onChange (v); }
+    }
+    void mouseDoubleClick (const juce::MouseEvent&) override { value = 0; repaint(); if (onChange) onChange (0); }
 };
 
 // ---------------------------------------------------------------- scrolling list of saved things

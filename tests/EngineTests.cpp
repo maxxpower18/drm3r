@@ -3,6 +3,8 @@
 #include "../Source/engine/Rng.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <map>
 #include <set>
 using namespace drm;
@@ -60,7 +62,7 @@ static void shuffles()
         std::vector<Lanes> seen { groove (s) };
         for (int n = 1; n <= 6; ++n)
         {
-            s.shuffle = n;
+            s.take.fill (n);
             Lanes L = groove (s);
             CHECK (! L.sameNotesAs (seen[0]), "%s d%d p%d shuffle %d equals the original", genre (g).name, d, p, n);
             for (size_t i = 1; i < seen.size(); ++i) { ++total; same += L.sameNotesAs (seen[i]); }
@@ -259,6 +261,113 @@ static void feel()
     CHECK (moved * 12 < kept, "moving the pad re-rolled %d of %d notes", moved, kept);
 }
 
+static std::array<Slot, kNumSlots> band()
+{
+    std::array<Slot, kNumSlots> b;
+    static const char* const names[] = { "Intro", "Verse 1", "Verse 2", "Pre-Chorus", "Chorus 1", "Chorus 2", "Post-Chorus", "Bridge", "Breakdown", "Solo", "Build", "Last Chorus", "Outro" };
+    for (int i = 0; i < kNumSlots; ++i) { b[(size_t) i] = slotFor (i % kNumGenres, i % 3, i); b[(size_t) i].name = i < 13 ? names[i] : "Slot"; b[(size_t) i].intensity = i == 4 || i == 5 || i == 11 ? 0.8f : 0.5f; }
+    return b;
+}
+static double loudness (const Performance& p, double from, double to) { double v = 0; int n = 0; for (auto& x : p.notes) if (x.beat >= from - 0.01 && x.beat < to - 0.01 && x.voice < PulseBeat) { v += x.vel; ++n; } return n ? v / n : 0; }
+static int notesIn (const Performance& p, double from, double to) { int n = 0; for (auto& x : p.notes) n += x.beat >= from - 0.01 && x.beat < to - 0.01 && x.voice < PulseBeat; return n; }
+
+static void parts()
+{
+    // Shuffle leaves a locked part exactly as it was, down to touch and timing, and changes something else
+    int changed = 0, total = 0; double kept = 0, all = 0;
+    for (int g = 0; g < kNumGenres; ++g) for (int d = 0; d < 3; ++d) for (int p = 0; p < 25; p += 4) for (int part = 0; part < Slot::NumParts; ++part)
+    {
+        Slot s = slotFor (g, d, p); s.fillEvery = 0; reshuffle (s); s.locks = (uint8_t) (1 << part);
+        const Lanes before = groove (s); const auto was = perform (s); const Slot old = s;
+        ++total; if (! reshuffle (s)) { CHECK (s.take == old.take, "a failed shuffle changed the groove"); continue; }
+        ++changed; const Lanes now = groove (s); const auto is = perform (s);
+        CHECK (now.sameNotesAs (before) == false, "nothing changed");
+        const std::string Lanes::* lane[] = { &Lanes::k, &Lanes::s, &Lanes::c, &Lanes::t };
+        const auto& a = before.*lane[part]; const auto& b = now.*lane[part];
+        for (size_t i = 0; i < std::max (a.size(), b.size()); ++i) CHECK (a[i % a.size()] == b[i % b.size()], "%s d%d p%d: locked part %d moved", genre (g).name, d, p, part);
+        if (part == Slot::PartKick) for (auto& x : was.notes) if (x.voice == Kick) { ++all; for (auto& y : is.notes) if (y.voice == Kick && std::abs (x.beat - y.beat) < 1e-6 && std::abs (x.ms - y.ms) < 0.01f && std::abs (x.vel - y.vel) < 3) { ++kept; break; } }
+    }
+    std::printf ("locks: %d of %d shuffles found something new, %.1f%% of locked kicks untouched\n", changed, total, 100.0 * kept / all);
+    CHECK (changed * 100 > total * 97, "locked shuffles run dry"); CHECK (kept > all * 0.96, "locked kicks drift");
+    Slot s = slotFor (0, 0, 0); s.locks = 15; CHECK (! reshuffle (s), "everything is locked");
+}
+
+static void trims()
+{
+    int last = 0; for (int t = -10; t <= 10; ++t) { const int v = trimmed (40, t); CHECK (v >= last, "trim goes backwards"); last = v; }
+    CHECK (trimmed (34, 0) == 34 && trimmed (34, 6) > 50 && trimmed (120, 10) <= 127 && trimmed (110, -10) < 45 && trimmed (1, -10) == 1, "trim range");
+    Kit k; k.trims[1] = 5; k.extras[0] = { "Clap", true, 39, guessRole ("Clap"), -4 }; const auto v = viewOf (k);
+    CHECK (finalVelocity (v, 1, 40) > 52 && finalVelocity (v, 0, 40) == 40 && finalVelocity (v, kBasics, 100) < 80, "trim reaches the drum");
+}
+
+static void songs()
+{
+    const auto b = band(); const Song song = suggestSong (b);
+    CHECK (song.sections.size() == 10 && song.sections[0].slot == 0 && song.sections[4].slot == 2 && song.sections[8].slot == 11 && song.sections.back().slot == 12, "suggested song");
+    std::vector<SectionMark> marks; const auto p = performSong (song, b, 124, &marks);
+    CHECK (std::abs (p.lengthBeats - song.bars() * 4.0) < 1e-9 && marks.size() == song.sections.size() + 1, "song length");
+    for (size_t i = 1; i < p.notes.size(); ++i) CHECK (p.notes[i].beat >= p.notes[i - 1].beat, "song out of order");
+    // pre-chorus (bars 21-24) builds into the chorus; the chorus (25-32) hands over gently to the verse
+    CHECK (resolveLead (song, 2, b) == Lead::Build && resolveLead (song, 3, b) == Lead::PullBack, "auto hand-overs");
+    CHECK (loudness (p, 92, 96) > loudness (p, 80, 84), "no build: %.1f then %.1f", loudness (p, 80, 84), loudness (p, 92, 96));
+    CHECK (loudness (p, 126, 128) < loudness (p, 112, 124) - 8, "no pull-back: %.1f then %.1f", loudness (p, 112, 124), loudness (p, 126, 128));
+    int first = 0, second = 0; Song twice; twice.sections = { { 4, 8, Lead::Straight }, { 4, 8, Lead::Straight } }; twice.ending = Ending::None; const auto q = performSong (twice, b, 124);
+    int sameFeel = 0; for (auto& x : q.notes) if (x.beat < 32) { ++first; for (auto& y : q.notes) if (y.voice == x.voice && std::abs (y.beat - 32 - x.beat) < 1e-6 && y.vel == x.vel && std::abs (y.ms - x.ms) < 0.05f) { ++sameFeel; break; } } else ++second;
+    CHECK (std::abs (first - second) < first / 6 && sameFeel * 4 < first, "the second chorus is a photocopy: %d of %d", sameFeel, first);
+    Song stop; stop.sections = { { 1, 4, Lead::Stop }, { 4, 4, Lead::Straight } }; stop.ending = Ending::Hit; const auto t = performSong (stop, b, 124);
+    CHECK (notesIn (t, 14.1, 16) == 0 && notesIn (t, 12, 14.1) > 0 && notesIn (t, 32, 33) >= 2 && notesIn (t, 33, 36) == 0 && std::abs (t.lengthBeats - 36) < 1e-9, "stop and final hit");
+    CHECK (performSong (Song(), b, 120).notes.empty() && Song().bars() == 0, "empty song");
+    Song one; one.sections = { { 0, 1, Lead::Build } }; CHECK (performSong (one, b, 120).notes.size() > 4, "one-bar song");
+    std::array<Slot, kNumSlots> plain; for (auto& s : plain) s.name = "Slot"; CHECK (suggestSong (plain).sections.size() == 7, "song without names");
+}
+
+static long allocations = 0; static bool counting = false;
+static void songPlayback()
+{
+    const auto b = band(); const Song song = suggestSong (b);
+    auto put = [&] (Rig& r) { std::vector<SectionMark> m; auto a = std::make_unique<SlotAudio>(); a->main = performSong (song, b, 120, &m); for (auto& x : m) a->marks.push_back ({ x.beat, x.slot }); r.player.setSong (std::move (a)); r.player.songOn = true; };
+    const auto file = midiFile (performSong (song, b, 120), song.bars(), 120, viewOf (Kit()), "Song"); int written = 0;
+    for (size_t i = 22; i + 2 < file.size(); ++i) if (file[i] == 0x99 && file[i + 1] < 128 && file[i + 2] > 0 && file[i + 2] < 128) { ++written; i += 2; }
+    for (int block : { 64, 1024 }) { Rig r; put (r); r.run (song.bars() * 4 + 16, {}, block); CHECK (std::abs (r.ons() - written) < 8, "song at block %d: played %d of %d", block, r.ons(), written); CHECK (r.player.playingSlot == -1, "song never ends"); }
+    { Rig r; put (r); r.host.ppq = 82; r.run (1); CHECK (r.player.playingSlot == 3 && std::abs (r.player.songPosition - 83) < 0.2, "joining mid-song: slot %d", r.player.playingSlot.load());
+      r.player.songOn = false; r.run (4); CHECK (r.player.playingSlot >= 0 && r.player.songPosition < 0, "back to slots"); }
+    { Rig r; put (r); r.player.songStart = 8; r.run (7.5); CHECK (r.ons() == 0, "started early"); r.run (4); CHECK (r.ons() > 4, "late start"); }
+    { Rig r; put (r); r.host.playing = false; r.player.previewSong = true; r.player.previewFrom = 96; r.player.preview = true; r.run (2); CHECK (r.player.playingSlot == 4, "preview from the chorus"); }
+    {   // tapping another part while previewing jumps there, and leaves nothing hanging
+        Rig r; put (r); r.host.playing = false; r.player.previewSong = true; r.player.preview = true; r.run (1.1); CHECK (r.player.playingSlot == song.sections[0].slot, "preview from the top");
+        for (double to : { 96.0, 20.0, 97.3, 0.0, 96.0 }) { r.player.previewSeek = to; r.run (1.1); CHECK (std::abs (r.player.songPosition - (to + 1.1)) < 0.2, "jump to %.1f landed on %.2f", to, r.player.songPosition.load()); }
+        CHECK (r.player.playingSlot == 4, "jump to the chorus"); r.player.preview = false; r.run (1);
+        std::map<int, int> open; for (auto& l : r.log) open[l.second.note] += l.second.velocity > 0 ? 1 : -1; for (auto& o : open) CHECK (o.second <= 0, "note %d left on after jumping", o.first);
+        r.player.previewSeek = 96; r.run (1); const int before = r.ons(); r.player.previewFrom = 0.0; r.player.preview = true; r.run (1); CHECK (r.player.playingSlot == song.sections[0].slot && r.ons() > before, "an old jump must not come back");
+    }
+    { Rig r; put (r); r.run (2, { { 1, { 0, 50, 90, true, 1 } }, { 1.5, { 0, 30, 90, true, 1 } }, { 1.8, { 0, 30, 0, false, 1 } } }); int own = 0; for (auto& l : r.log) own += l.second.channel == 1; CHECK (own == 2, "keys during a song"); }
+}
+
+static void oldBugs()
+{
+    {   // the fill button must not double the next downbeat
+        Rig r; int doubled = 0;
+        for (int k = 0; k < 40; ++k)
+        {
+            r.host.ppq = std::floor (r.host.ppq / 4) * 4 + 4; r.player.requestSlot = k % kNumSlots; r.run (5); r.player.requestFill = true; r.log.clear(); r.run (7);
+            double last = -9; for (auto& l : r.log) if (l.second.note == 36 && l.second.velocity > 0) { doubled += l.first - last < 0.04; last = l.first; }
+        }
+        CHECK (doubled == 0, "%d doubled kicks", doubled);
+    }
+    {   // switching on mid-note must not strand it
+        Rig r; r.player.enabled = false; r.run (1, { { 0, { 0, 50, 100, true, 10 } } }); r.player.enabled = true; r.host.playing = false; r.log.clear(); r.run (1, { { r.host.ppq, { 0, 50, 0, false, 10 } } });
+        CHECK (r.log.size() == 1 && r.log[0].second.velocity == 0, "stranded note");
+    }
+    {   // hosts that stop without note-offs
+        Rig r; r.player.mode = 1; r.run (4, { { 0, { 0, 48, 100, true, 1 } } }); r.host.playing = false; r.run (1); r.host.playing = true; r.host.ppq = 0; r.log.clear(); r.run (4); CHECK (r.ons() == 0, "phantom slot");
+    }
+    {   // never ask for memory on the audio thread
+        Rig r; r.out.reserve (4096); r.in.reserve (64); r.run (1); std::vector<MidiIn> none; none.reserve (8);
+        allocations = 0; for (int i = 0; i < 6000; ++i) { counting = true; r.player.process (r.host, 256, none, r.out); counting = false; r.host.ppq += 256 * 2.0 / 48000; }
+        CHECK (allocations == 0, "%ld allocations while playing", allocations);
+    }
+}
+
 static void fileOutput()
 {
     const Slot s = slotFor (0, 2, 0);
@@ -267,10 +376,16 @@ static void fileOutput()
     if (FILE* o = std::fopen ("test.mid", "wb")) { std::fwrite (f.data(), 1, f.size(), o); std::fclose (o); }
 }
 
+void* operator new (size_t n) { if (counting) ++allocations; if (void* p = std::malloc (n ? n : 1)) return p; throw std::bad_alloc(); }
+void* operator new (size_t n, const std::nothrow_t&) noexcept { if (counting) ++allocations; return std::malloc (n ? n : 1); }
+void operator delete (void* p) noexcept { std::free (p); }
+void operator delete (void* p, const std::nothrow_t&) noexcept { std::free (p); }
+void operator delete (void* p, size_t) noexcept { std::free (p); }
+
 int main()
 {
     content(); if (failures) { std::printf ("%d failures\n", failures); return 1; }
-    shuffles(); playable(); dynamics(); feel(); kits(); playback(); fileOutput();
+    shuffles(); playable(); dynamics(); feel(); kits(); parts(); trims(); songs(); playback(); songPlayback(); oldBugs(); fileOutput();
     std::printf (failures ? "%d failures\n" : "all good\n", failures);
     return failures != 0;
 }

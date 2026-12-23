@@ -38,10 +38,12 @@ struct Role { const char* name; int voice; bool layer; const char* hint; };     
 const std::vector<Role>& roles();           // [0] is "nothing yet"
 int guessRole (const std::string& drumName);
 
-struct Extra { std::string name; bool on = false; int note = -1; int role = 0; };
+struct Extra { std::string name; bool on = false; int note = -1; int role = 0; int trim = 0; };
+constexpr int kTrimMax = 10;                // loudness trim runs from -10 to +10
 struct Kit
 {
     std::array<int, kBasics> notes {{ 36, 38, 42, 46, 51, 49, 50, 47, 43 }};    // General MIDI
+    std::array<int, kBasics> trims {};
     std::array<Extra, kExtras> extras;
     int channel = 10, velMin = 1, velMax = 127;
 };
@@ -52,11 +54,14 @@ struct KitView
     std::array<int16_t, kBasics> notes {};
     struct X { int16_t note = -1; int8_t role = 0; };       // role 0 = off
     std::array<X, kExtras> extras {};
+    std::array<int8_t, kOutputs> trims {};
     int channel = 10, velMin = 1, velMax = 127;
 };
 KitView viewOf (const Kit&);
 float foldLevel (int voice);                // how hard to hit the stand-in when a drum is missing
 int mapVelocity (int vel, int velMin, int velMax);
+int trimmed (int vel, int trim);            // up lifts the quiet notes most, down turns everything down
+inline int finalVelocity (const KitView& k, int output, int vel) { return mapVelocity (trimmed (vel, k.trims[(size_t) output]), k.velMin, k.velMax); }
 
 // ---------------------------------------------------------------- written material
 // Lanes are strings, one character per grid step; short lanes repeat to fill the pattern.
@@ -136,7 +141,11 @@ struct Slot
     std::string name;
     int genre = 0, drummer = 0;
     int pattern = 0;                // 0-14 genre patterns, 15-24 the drummer's own
-    int shuffle = 0;                // 0 = as written
+    // Which shuffle each part is on (0 = as written). They move together unless you lock some.
+    enum Part : int { PartKick, PartSnare, PartHands, PartToms, NumParts };
+    std::array<int, NumParts> take {};
+    uint8_t locks = 0;              // bit per Part: Shuffle leaves these alone
+    bool shuffled() const { for (int t : take) if (t > 0) return true; return false; }
 
     float complexity = 0.5f, intensity = 0.62f;
     float swing = 0.0f, feel = 0.5f, humanize = 0.5f, dynamics = 0.5f, ghosts = 0.5f, hats = 0.5f;
@@ -200,5 +209,18 @@ struct Performance
 {
     double lengthBeats = 0;
     std::vector<Note> notes;    // sorted by beat
+};
+
+// ---------------------------------------------------------------- a whole song
+enum class Lead : int { Auto, Build, Fill, PullBack, Stop, Straight, Count };       // how a section hands over to the next
+enum class Ending : int { None, Hit, Big, Count };
+struct Section { int slot = 0, bars = 8; Lead lead = Lead::Auto; };
+struct Song
+{
+    std::vector<Section> sections;
+    Ending ending = Ending::Big;
+    int startBar = 1;               // the bar of your project where the song begins
+    static constexpr int kMaxSections = 48, kMaxBars = 64;
+    int bars() const { int n = 0; for (const auto& s : sections) n += s.bars; return n + (sections.empty() || ending == Ending::None ? 0 : 1); }
 };
 } // namespace drm

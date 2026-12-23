@@ -18,13 +18,13 @@ int main()
 
     // ---- whole set-ups
     p.select (3, false);
-    p.edit ([] (Slot& s) { s.name = "Caf\xc3\xa9 / Bridge"; s.genre = 6; s.drummer = 2; s.pattern = 21; s.shuffle = 4; s.complexity = .83f; s.intensity = .21f; s.ownSnare = true; s.snareSteps[4] = 3; s.hands = Hands::Ride; });
+    p.edit ([] (Slot& s) { s.name = "Caf\xc3\xa9 / Bridge"; s.genre = 6; s.drummer = 2; s.pattern = 21; s.take = { 4, 1003, 1003, 1003 }; s.locks = 1; s.complexity = .83f; s.intensity = .21f; s.ownSnare = true; s.snareSteps[4] = 3; s.hands = Hands::Ride; });
     p.editKit ([] (Kit& k) { k.notes[0] = 60; k.extras[2] = { "Trash \"Lid\" & Co", true, 77, guessRole ("China") }; k.velMax = 110; });
     const juce::String odd = juce::String::fromUTF8 ("A/B: mix <1> \xe2\x99\xa5"); CHECK (p.saveSetup (odd)); CHECK (p.saveSetup ("Plain")); CHECK (p.setups.names().size() == 2 && p.setups.exists (odd));
     p.edit ([] (Slot& s) { s = Slot(); s.name = "Changed"; }); p.editKit ([] (Kit& k) { k = Kit(); k.notes[1] = 99; });
     CHECK (p.loadSetup (odd, false)); CHECK (p.slot (3).pattern == 21 && p.slot (3).name == "Caf\xc3\xa9 / Bridge"); CHECK (p.kit().notes[1] == 99 && p.kit().notes[0] == 36);
     CHECK (p.loadSetup (odd, true));
-    const auto& s = p.slot (3); CHECK (s.shuffle == 4 && std::abs (s.complexity - .83f) < 1e-4f && s.ownSnare && s.snareSteps[4] == 3 && s.hands == Hands::Ride); CHECK (p.selectedSlot() == 3);
+    const auto& s = p.slot (3); CHECK (s.take[0] == 4 && s.take[3] == 1003 && s.locks == 1 && std::abs (s.complexity - .83f) < 1e-4f && s.ownSnare && s.snareSteps[4] == 3 && s.hands == Hands::Ride); CHECK (p.selectedSlot() == 3);
     CHECK (p.kit().notes[0] == 60 && p.kit().extras[2].name == "Trash \"Lid\" & Co" && p.kit().extras[2].on && p.kit().velMax == 110);
     CHECK (p.setups.rename ("Plain", "PLAIN") && p.setups.exists ("plain") && p.setups.names().size() == 2); CHECK (! p.setups.rename ("PLAIN", odd)); CHECK (p.setups.remove ("PLAIN") && p.setups.names().size() == 1); CHECK (! p.loadSetup ("PLAIN", true));
     p.setPower (false); CHECK (p.loadSetup (odd, true) && ! p.power()); p.setPower (true);
@@ -77,6 +77,47 @@ int main()
     button ("Done"); button (p.setupName.isEmpty() ? "Presets" : p.setupName); button ("Save current as new"); type ("Night set"); button ("Save"); CHECK (p.setups.exists ("Night set"));
     const auto was = p.slot (1).pattern; p.editSlot (1, [&] (Slot& x) { x.pattern = (was + 3) % 25; }); button ("Load"); CHECK (p.slot (1).pattern == was); button ("Undo last load"); CHECK (p.slot (1).pattern == (was + 3) % 25);
     button ("Done");
+
+    // ---- song page: add, reorder by dragging, lengths, undo, and the whole song as one file
+    const int old = (int) p.song().sections.size(); CHECK (old == 0); button ("Song");          // a project from before there were songs opens without one
+    auto named = [&] (const juce::String& t) { return find (page, [&] (juce::Component& x) { return x.getTitle() == t && dynamic_cast<ui::Button*> (&x) == nullptr; }); };
+    auto* song = named ("Song"); auto* strip = named ("Slots"); CHECK (song != nullptr && strip != nullptr);
+    if (song != nullptr && strip != nullptr)
+    {
+        const int chosen = p.selectedSlot();
+        touch (*strip, 0.75f, 0.25f); CHECK ((int) p.song().sections.size() == old + 1 && p.song().sections.back().slot == 7 && p.selectedSlot() == chosen);
+        button ("Undo"); CHECK ((int) p.song().sections.size() == old); button ("Undo"); CHECK ((int) p.song().sections.size() == old + 1); button ("Remove"); CHECK ((int) p.song().sections.size() == old);
+        button ("Suggest"); CHECK (p.song().sections.size() == 9);        // nine: the project loaded above has no slot called Intro
+        button ("Clear"); CHECK (p.song().sections.empty() && p.song().bars() == 0); button ("Undo"); CHECK (p.song().sections.size() == 9);
+        const auto first = p.song().sections[0].slot, second = p.song().sections[1].slot;
+        touch (*song, 0.09f, 0.18f); button ("Later"); CHECK (p.song().sections[0].slot == second && p.song().sections[1].slot == first); button ("Earlier"); CHECK (p.song().sections[0].slot == first);
+        {   // pick up the first part and drop it further along
+            const juce::Point<float> from ((float) song->getWidth() * 0.09f, (float) song->getHeight() * 0.18f), to ((float) song->getWidth() * 0.45f, from.y); auto src = juce::Desktop::getInstance().getMainMouseSource(); const auto now = juce::Time::getCurrentTime();
+            auto ev = [&] (juce::Point<float> q, bool dragged) { return juce::MouseEvent (src, q, juce::ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, song, song, now, from, now, 1, dragged); };
+            song->mouseDown (ev (from, false)); song->mouseDrag (ev (to, true)); spin (30); song->mouseUp (ev (to, true)); CHECK (p.song().sections[0].slot == second && p.song().sections.size() == 9); button ("Undo"); CHECK (p.song().sections[0].slot == first);
+        }
+        button ("Play with my project"); CHECK (p.player.songOn); spin (200);
+        const auto whole = p.writeSong(); CHECK (whole.getSize() > 5000 && whole.getFileName().contains (juce::String (p.song().bars()) + " bars"));
+        juce::MemoryBlock withSong; p.getStateInformation (withSong); const auto n = p.song().sections.size(); button ("Clear"); p.setStateInformation (withSong.getData(), (int) withSong.getSize()); CHECK (p.song().sections.size() == n && p.player.songOn); p.player.songOn = false; spin();
+        button ("Done"); CHECK (named ("Song") == nullptr);
+    }
+
+    // ---- locks, going back, favorites
+    p.select (2, false); p.edit ([] (Slot& x) { x.genre = 1; x.drummer = 2; x.pattern = 3; x.take.fill (0); x.locks = 0; x.ownKick = false; }); p.forgetPast(); ++p.stateVersion; spin();
+    button ("Shuffle"); const auto one = p.current().take; CHECK (one[0] > 0 && one[0] == one[3]);
+    if (auto* g = named ("Groove")) touch (*g, 91.0f / (float) g->getWidth(), 0.86f); CHECK (p.current().locks == 1);        // the padlock on the kick row
+    button ("Shuffle the rest"); CHECK (p.current().take[0] == one[0] && p.current().take[1] != one[1]);
+    if (auto* st = find (page, [] (juce::Component& x) { return dynamic_cast<ui::StarButton*> (&x) != nullptr; })) { static_cast<ui::Button*> (st)->onTap(); spin (30); }
+    CHECK (p.isStarred() && p.favorites.names().size() == 1); const auto starred = p.current();
+    button ("Back"); CHECK (p.current().take == one && ! p.isStarred()); button ("Back"); CHECK (! p.current().shuffled() && ! p.canGoBack());
+    p.select (6, false); const auto had = p.current(); CHECK (p.loadFavorite (p.favorites.names()[0]) && p.current().take == starred.take && p.current().genre == 1 && p.current().name == had.name); p.goBack(); CHECK (p.current().pattern == had.pattern && p.current().genre == had.genre);
+    p.edit ([] (Slot& x) { x.take.fill (3); }); p.forgetPast(); p.goBack(); CHECK (p.current().take[1] == 2);                      // shuffles from version 1.1 still step back
+
+    // ---- a trim reaches the file you drag out, and survives saving
+    p.editKit ([] (Kit& k) { k = Kit(); k.trims[1] = 7; k.extras[3] = { "Bell", true, 81, 5, -6 }; }); CHECK (p.saveKit ("Trimmed")); p.editKit ([] (Kit& k) { k = Kit(); }); CHECK (p.loadKit ("Trimmed") && p.kit().trims[1] == 7 && p.kit().extras[3].trim == -6);
+
+    // ---- closing the screen while it listens for a drum must not leave the slot keys dead
+    button ("Kit map"); button ("Learn from MIDI in"); CHECK (p.player.learning); ed.reset(); CHECK (! p.player.learning); ed.reset (p.createEditor()); ed->setSize (900, 600); spin();
 
     // ---- playing: a new tempo re-renders, and the MIDI file matches the kit
     const auto f = p.writeMidi (p.selectedSlot(), 4); CHECK (f.getSize() > 200 && f.getFileName().endsWith (".mid"));

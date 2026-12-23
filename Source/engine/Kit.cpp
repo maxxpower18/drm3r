@@ -1,4 +1,6 @@
 #include "Types.h"
+#include <algorithm>
+#include <cmath>
 
 namespace drm
 {
@@ -92,11 +94,19 @@ int guessRole (const std::string& name)
 KitView viewOf (const Kit& k)
 {
     KitView v;
-    for (int i = 0; i < kBasics; ++i) v.notes[(size_t) i] = (int16_t) k.notes[(size_t) i];
+    for (int i = 0; i < kBasics; ++i) { v.notes[(size_t) i] = (int16_t) k.notes[(size_t) i]; v.trims[(size_t) i] = (int8_t) k.trims[(size_t) i]; }
     for (int i = 0; i < kExtras; ++i)
-        if (const auto& x = k.extras[(size_t) i]; x.on) v.extras[(size_t) i] = { (int16_t) x.note, (int8_t) x.role };
+        if (const auto& x = k.extras[(size_t) i]; x.on) { v.extras[(size_t) i] = { (int16_t) x.note, (int8_t) x.role }; v.trims[(size_t) (kBasics + i)] = (int8_t) x.trim; }
     v.channel = k.channel; v.velMin = k.velMin; v.velMax = k.velMax;
     return v;
+}
+
+int trimmed (int vel, int trim)
+{
+    if (trim == 0 || vel <= 0) return vel;
+    const float v = (float) vel / 127.0f, t = (float) trim / (float) kTrimMax;
+    const float out = t > 0 ? std::pow (v, 1.0f / (1.0f + 0.9f * t)) : v * (1.0f + 0.65f * t);
+    return std::max (1, std::min (127, (int) std::lround (out * 127.0f)));
 }
 
 float foldLevel (int v)

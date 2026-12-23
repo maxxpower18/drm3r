@@ -4,6 +4,7 @@
 #include "Presets.h"
 #include "PreviewKit.h"
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <optional>
 
 class Drm3rProcessor : public juce::AudioProcessor, private juce::AudioProcessorParameter::Listener, private juce::AsyncUpdater, private juce::Timer
 {
@@ -21,9 +22,36 @@ public:
     {
         { const juce::ScopedLock l (stateLock); change (slots[(size_t) i]); }
         renderSlot (i);
+        songStale = true;
         changed();
     }
-    const drm::Performance& performance (int i) const { return shown[(size_t) i]; }
+    const drm::Performance& performance (int i) { if (stale[(size_t) i]) renderSlot (i); return shown[(size_t) i]; }
+
+    // ---- shuffling: Back undoes shuffles, and loading a favorite
+    bool shuffle();
+    bool canGoBack() const { return ! past[(size_t) selected].empty() || current().shuffled(); }
+    void goBack();
+    void forgetPast() { past[(size_t) selected].clear(); }      // a different pattern is a new start
+
+    // ---- starred grooves, shared by every project
+    PresetFolder favorites { "Favorites", ".drm3rgroove" };
+    bool isStarred() const;
+    juce::String toggleStar();                                  // returns what happened, for the screen
+    bool loadFavorite (const juce::String& name);
+    void readFavorites();
+
+    // ---- the song
+    const drm::Song& song() const { return arrangement; }
+    template <typename F> void editSong (F&& change)
+    {
+        songBefore = arrangement;
+        { const juce::ScopedLock l (stateLock); change (arrangement); }
+        songChanged();
+    }
+    bool canUndoSong() const { return songBefore.has_value(); }
+    void undoSong() { if (songBefore) { std::swap (*songBefore, arrangement); songChanged(); } }
+    const std::array<drm::Slot, drm::kNumSlots>& allSlots() const { return slots; }
+    juce::File writeSong();
 
     // ---- global
     drm::Player player;
@@ -80,6 +108,17 @@ public:
 
 private:
     void renderSlot (int);
+    void renderSong();
+    void songChanged() { player.songStart = (arrangement.startBar - 1) * 4.0; songStale = true; ++stateVersion; changed(); }
+    struct Past { bool whole; drm::Slot slot; };
+    std::array<std::vector<Past>, drm::kNumSlots> past;
+    juce::StringArray starredKeys, starredNames;
+    drm::Song arrangement;
+    std::optional<drm::Song> songBefore;
+    drm::Performance songNotes;
+    std::array<bool, drm::kNumSlots> stale {};
+    bool songStale = true;
+    juce::MidiBuffer others;
     void changed() { dirty = true; }
     juce::ValueTree everything();
     void restore (const juce::ValueTree&, bool withKit);

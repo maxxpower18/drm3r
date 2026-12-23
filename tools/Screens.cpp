@@ -29,7 +29,7 @@ int main (int argc, char** argv)
     auto tap = [&] (const juce::String& title) { std::function<bool (juce::Component&)> go = [&] (juce::Component& c) { if (auto* b = dynamic_cast<ui::Button*> (&c); b && b->label.startsWith (title) && b->onTap) { b->onTap(); return true; } for (auto* k : c.getChildren()) if (k->isVisible() && go (*k)) return true; return false; }; go (page); };
 
     run (18.6); shot ("landscape", 1194, 834);
-    p.edit ([] (drm::Slot& s) { s.genre = 7; s.drummer = 1; s.pattern = 15; s.ownKick = true; s.kickSteps = { 3,0,0,1,0,0,3,0,2,0,0,0,0,0,2,0 }; s.shuffle = 0; s.complexity = .7f; });
+    p.edit ([] (drm::Slot& s) { s.genre = 7; s.drummer = 1; s.pattern = 15; s.ownKick = true; s.kickSteps = { 3,0,0,1,0,0,3,0,2,0,0,0,0,0,2,0 }; s.take.fill (0); s.locks = 1; s.complexity = .7f; });
     p.player.requestSlot = 6; p.setPower (true); tap ("Shuffle"); run (1.0);
     shot ("portrait", 834, 1194); shot ("strip", 1194, 420); shot ("small", 900, 600);
     p.editKit ([] (drm::Kit& k) { k.extras[0] = { "Clap", true, 39, drm::guessRole ("Clap") }; k.extras[1] = { "Trash Can", true, 60, 0 }; k.extras[2] = { "Shaker", false, 70, drm::guessRole ("Shaker") }; });
@@ -37,7 +37,10 @@ int main (int argc, char** argv)
     tap ("Kit map"); run (0.1); shot ("map", 1194, 834); shot ("map_strip", 1194, 420); shot ("map_portrait", 834, 1194);
     if (auto* km = [&] () -> juce::Component* { for (auto* c : page.getChildren()) if (c->getTitle() == "Kit map" && c->getNumChildComponents() > 5) return c; return nullptr; }())
         { auto src = juce::Desktop::getInstance().getMainMouseSource(); juce::ignoreUnused (src, km); }
-    tap ("Kit map"); tap ("Black"); run (0.1); shot ("presets", 1194, 834); shot ("presets_strip", 1194, 420); tap ("Done");
+    p.editKit ([] (drm::Kit& k) { k.trims[1] = 4; k.trims[2] = -3; k.extras[0].trim = -2; }); shot ("map", 1194, 834);
+    tap ("Song"); p.player.songOn = true; host.ppq = 4 * 25; run (1.0); shot ("song", 1194, 834); shot ("song_strip", 1194, 420); shot ("song_portrait", 834, 1194); tap ("Song"); p.player.songOn = false;
+    p.toggleStar(); p.select (4, false); p.toggleStar(); ++p.stateVersion; run (0.1); tap ("Favorites"); shot ("favorites", 1194, 834); tap ("Back to");
+    tap ("Presets"); tap ("Black"); run (0.1); shot ("presets", 1194, 834); shot ("presets_strip", 1194, 420); tap ("Done");
     tap ("C#2"); shot ("dialog", 1194, 834);
     for (auto* c : page.getChildren()) if (c->getBounds() == page.getLocalBounds()) c->setVisible (false);
     p.setPower (false); run (0.1); shot ("off", 1194, 834);
